@@ -62,6 +62,104 @@ function changedCloud(ctx) {
   const result = db.export(); db.close(); return result;
 }
 
+test('费率设置：默认 0.25%，修改后新消费使用新费率、历史流水不变', async t => {
+  const { ctx, setForm, snapshots, elements } = app(t);
+  assert.equal(ctx.getDefaultFeeRate(), 0.0025);
+  const oldId = await add(ctx, 'spend', '2026-10-15', 10000);
+  elements.feeRateLabel = { textContent: '' };
+  setForm({ feePercent: '0.38' });
+  await ctx.saveFeeSetting();
+  assert.equal(ctx.getDefaultFeeRate(), 0.0038);
+  assert.equal(elements.feeRateLabel.textContent, '0.38%');
+  const newId = await add(ctx, 'spend', '2026-10-15', 10000);
+  const oldTx = ctx.allTx().find(x => x.id === oldId), newTx = ctx.allTx().find(x => x.id === newId);
+  assert.equal(oldTx.feeRate, 0.0025); assert.equal(ctx.getFeeAmount(oldTx), 25);
+  assert.equal(newTx.feeRate, 0.0038); assert.equal(ctx.getFeeAmount(newTx), 38);
+  const restored = new SQL.Database(snapshots.at(-1));
+  assert.equal(ctx.getDefaultFeeRate(restored), 0.0038); restored.close();
+});
+
+test('费率设置：设置示例、记账预览与保存手续费一致', async t => {
+  const { ctx, setForm, elements } = app(t);
+  elements.feeExample = { textContent: '' };
+  setForm({ feePercent: '0.38' }); ctx.updateFeeExample();
+  assert.match(elements.feeExample.textContent, /手续费 ¥38，到账 ¥9,962/);
+  await ctx.saveFeeSetting();
+  elements.settleBox = { classList: { add() {}, remove() {} } };
+  for (const key of ['recFee', 'recSettle', 'recFeeRate']) elements[key] = { textContent: '' };
+  setForm({ recAmt: '10000', recDate: '2026-10-15' });
+  ctx.updateSettle();
+  assert.equal(elements.recFeeRate.textContent, '0.38%');
+  assert.equal(elements.recFee.textContent, '¥38');
+  assert.equal(elements.recSettle.textContent, '¥9,962');
+  await ctx.saveRecord(1);
+  assert.equal(ctx.getFeeAmount(ctx.allTx()[0]), 38);
+});
+
+test('费率设置：支持零费率，显式费率、还款和分期不使用默认值', async t => {
+  const { ctx } = app(t);
+  await ctx.setDefaultFeePercent('0');
+  const zeroId = await add(ctx, 'spend', '2026-10-15', 100);
+  assert.equal(ctx.allTx().find(x => x.id === zeroId).feeRate, 0);
+  await ctx.setDefaultFeePercent('0.6');
+  for (const [type, extra, rate] of [
+    ['spend', { feeRate: 0 }, 0], ['spend', { feeRate: 0.001 }, 0.001],
+    ['spend', { feeRate: 0, instId: 1, instPeriod: 1 }, 0], ['repayment', {}, null]
+  ]) {
+    const id = await add(ctx, type, '2026-10-15', 100, extra);
+    assert.equal(ctx.allTx().find(x => x.id === id).feeRate, rate);
+  }
+  for (const feeRate of [null, undefined, '']) {
+    const id = await add(ctx, 'spend', '2026-10-15', 100, { feeRate });
+    assert.equal(ctx.allTx().find(x => x.id === id).feeRate, 0.006);
+  }
+});
+
+test('费率设置：拒绝空值、负值、超限及非法输入，保存失败保留原值', async t => {
+  const { ctx, snapshots } = app(t);
+  await ctx.setDefaultFeePercent('0.38');
+  const saves = snapshots.length;
+  for (const value of ['', ' ', '-0.1', '101', 'Infinity', 'abc', '0.25%', '0.2x', '0x10', '0.1234567']) {
+    await assert.rejects(ctx.setDefaultFeePercent(value), /请输入/);
+    assert.equal(ctx.getDefaultFeeRate(), 0.0038);
+  }
+  assert.equal(snapshots.length, saves);
+  ctx.persistNow = async () => { throw new Error('disk full'); };
+  await assert.rejects(ctx.setDefaultFeePercent('0.6'), /disk full/);
+  assert.equal(ctx.getDefaultFeeRate(), 0.0038);
+});
+
+test('费率设置：旧库兼容、导入恢复及同步差异均包含默认费率', async t => {
+  const { ctx } = app(t);
+  const original = ctx.summarizeDb(state(ctx, 'db'));
+  await ctx.setDefaultFeePercent('0.25');
+  assert.equal(ctx.summarizeDb(state(ctx, 'db')).canon, original.canon);
+  await ctx.setDefaultFeePercent('0.38');
+  const custom = bytes(ctx), summary = ctx.summarizeDb(state(ctx, 'db'));
+  assert.notEqual(summary.canon, original.canon);
+  const diffs = ctx.computeDiffs(original, summary);
+  assert.equal(diffs.length, 1);
+  assert.equal(diffs[0].title, '设置 消费手续费率');
+  assert.equal(diffs[0].lines[0].a, '0.25%'); assert.equal(diffs[0].lines[0].b, '0.38%');
+  const legacy = new SQL.Database(custom); legacy.run('DROP TABLE settings');
+  await ctx.replaceDatabase(legacy.export()); legacy.close();
+  assert.equal(ctx.getDefaultFeeRate(), 0.0025);
+  await ctx.replaceDatabase(custom);
+  assert.equal(ctx.getDefaultFeeRate(), 0.0038);
+});
+
+test('费率设置：仅费率不同也触发同步冲突，自定义费率不会被当成空库', async t => {
+  const { ctx, messages } = app(t);
+  remote(ctx, bytes(ctx));
+  await ctx.setDefaultFeePercent('0.38');
+  await ctx.syncOnOpen();
+  assert.ok(messages.includes('数据不一致,请选择'));
+  assert.ok(state(ctx, 'pendingCloudBytes'));
+  ctx.run('DELETE FROM cards');
+  assert.equal(ctx.isDbEmpty(), false);
+  assert.equal(ctx.summarizeDb(state(ctx, 'db')).empty, false);
+});
+
 test('R1：逾期补还只结清旧账，下一期仍需还款', async t => {
   const { ctx } = app(t);
   await add(ctx, 'spend', '2026-08-25', 6000);

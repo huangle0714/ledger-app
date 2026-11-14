@@ -143,7 +143,9 @@ CREATE TABLE IF NOT EXISTS installments(
   feeMode TEXT, monthRate REAL,
   PRIMARY KEY(cardId, id));
 CREATE TABLE IF NOT EXISTS plates(
-  id INTEGER PRIMARY KEY, name TEXT, owner TEXT, lastWay TEXT, lastUsedAt TEXT);`;
+  id INTEGER PRIMARY KEY, name TEXT, owner TEXT, lastWay TEXT, lastUsedAt TEXT);
+CREATE TABLE IF NOT EXISTS settings(
+  key TEXT PRIMARY KEY, value TEXT NOT NULL);`;
 
 /* 老库升级:全部 CREATE 都带 IF NOT EXISTS,可反复执行;
    后加的列用 PRAGMA 探测后单独补,老备份读进来一样走这里。
@@ -229,6 +231,35 @@ async function persist() {
   scheduleAutoSync();
 }
 /* ---------- 业务逻辑(忠实移植 xyk) ---------- */
+// 默认费率仅用于新消费；历史流水及旧格式导入继续使用原有费率口径。
+function getDefaultFeeRate(target = db) {
+  if (!target || !tableCols(target, 'settings').length) return DEFAULT_FEE_RATE;
+  const rows = allFrom(target, "SELECT value FROM settings WHERE key='defaultFeeRate'");
+  const raw = rows.length ? String(rows[0].value).trim() : '';
+  const rate = Number(raw);
+  return raw && Number.isFinite(rate) && rate >= 0 && rate <= 1 ? rate : DEFAULT_FEE_RATE;
+}
+function feePercentText(rate) { return String(Number((rate * 100).toFixed(6))); }
+function parseFeePercent(value) {
+  const raw = String(value == null ? '' : value).trim();
+  const percent = Number(raw);
+  if (!/^(?:\d+(?:\.\d{1,6})?|\.\d{1,6})$/.test(raw) || !Number.isFinite(percent) || percent < 0 || percent > 100) {
+    throw new Error('请输入 0～100 之间的手续费率，最多 6 位小数');
+  }
+  return percent / 100;
+}
+async function setDefaultFeePercent(value) {
+  ensureWritable();
+  const rate = parseFeePercent(value);
+  const previous = all("SELECT value FROM settings WHERE key='defaultFeeRate'");
+  run('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)', ['defaultFeeRate', String(rate)]);
+  try { await persist(); }
+  catch (e) {
+    if (previous.length) run('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)', ['defaultFeeRate', previous[0].value]);
+    else run("DELETE FROM settings WHERE key='defaultFeeRate'");
+    throw e;
+  }
+}
 function getFeeRate(t) { const r = Number(t.feeRate); return Number.isFinite(r) && r >= 0 ? r : DEFAULT_FEE_RATE; }
 function getFeeAmount(t) { return Number(t.amount || 0) * getFeeRate(t); }
 function parseDate(s) { return new Date(`${s}T00:00:00`); }
@@ -480,7 +511,7 @@ function insertTransaction(cardId, input) {
   if (!Number.isFinite(Number(input.amount)) || Number(input.amount) < 0) throw new Error('流水金额不能为负数或无效数值');
   if (input.limitAmount != null && (!Number.isFinite(Number(input.limitAmount)) || Number(input.limitAmount) < 0)) throw new Error('影响额度金额无效');
   const type = input.type === 'repayment' ? 'repayment' : 'spend';
-  const feeRate = type === 'repayment' ? null : (Number.isFinite(Number(input.feeRate)) && Number(input.feeRate) >= 0 ? Number(input.feeRate) : DEFAULT_FEE_RATE);
+  const feeRate = type === 'repayment' ? null : (input.feeRate != null && input.feeRate !== '' && Number.isFinite(Number(input.feeRate)) && Number(input.feeRate) >= 0 ? Number(input.feeRate) : getDefaultFeeRate());
   const tx = { cardId, date: input.date, time: input.time || nowTime(), createdAt: nowStamp(), amount: Number(input.amount || 0), note: input.note || (type === 'repayment' ? '还款' : '消费'), type, feeRate,
     limitAmount: input.limitAmount != null ? Number(input.limitAmount) : null,
     instId: input.instId != null ? Number(input.instId) : null,
@@ -1021,12 +1052,13 @@ function confirmDelPlate(id) {
 }
 /* ---------- 页面切换 ---------- */
 /* 每轮整体重绘先清逾期缓存:同步/导入这类不走 persist() 的入口也能拿到新结果 */
-function renderAll() { resetOverdueCache(); renderHome(); renderCards(); renderPlates(); }
+function renderAll() { resetOverdueCache(); renderHome(); renderCards(); renderPlates(); renderFeeSetting(); }
 function go(p) {
   document.querySelectorAll('.page').forEach(x => x.classList.toggle('active', x.dataset.page === p));
   document.querySelectorAll('.nav-item').forEach((n, i) => n.classList.toggle('active', ['home', 'plates', 'settings'][i] === p));
   document.getElementById('pageTitle').textContent = titles[p];
   if (p === 'plates') renderPlates();
+  if (p === 'settings') renderFeeSetting();
   window.scrollTo(0, 0);
 }
 /* ---------- 弹层通用 ---------- */
@@ -1038,6 +1070,40 @@ function closeM() {
 }
 function setModal(title, html) { document.getElementById('mTitle').textContent = title; document.getElementById('mBody').innerHTML = html; show(); }
 function val(id) { const e = document.getElementById(id); return e ? e.value.trim() : ''; }
+
+/* ---------- 默认消费手续费率 ---------- */
+let feeSettingSaving = false;
+function renderFeeSetting() {
+  const label = document.getElementById('feeRateLabel');
+  if (label) label.textContent = feePercentText(getDefaultFeeRate()) + '%';
+}
+function openFeeSetting() {
+  setModal('消费手续费率',
+    `<label class="field-label" for="feePercent">手续费率（%）</label>` +
+    `<input id="feePercent" class="modal-input" inputmode="decimal" value="${feePercentText(getDefaultFeeRate())}" placeholder="例如 0.25" oninput="updateFeeExample()">` +
+    `<p class="muted">输入 0.25 表示 0.25%。仅用于之后新记的普通消费，历史流水保留原费率；还款和分期按原规则计算。</p>` +
+    `<div class="settle-line" id="feeExample" aria-live="polite"></div>` +
+    `<button class="primary-action" id="feeSettingSave" onclick="saveFeeSetting()">保存费率</button>`);
+  updateFeeExample();
+}
+function updateFeeExample() {
+  const example = document.getElementById('feeExample'); if (!example) return;
+  try {
+    const fee = money2(10000 * parseFeePercent(val('feePercent')));
+    example.textContent = `消费 ¥10,000：手续费 ${yuan(fee)}，到账 ${yuan(money2(10000 - fee))}`;
+  } catch (e) { example.textContent = e.message; }
+}
+async function saveFeeSetting() {
+  if (feeSettingSaving) return;
+  feeSettingSaving = true;
+  const save = document.getElementById('feeSettingSave');
+  if (save) save.disabled = true;
+  try {
+    await setDefaultFeePercent(val('feePercent'));
+    renderFeeSetting(); closeM(); toast('消费手续费率已保存');
+  } catch (e) { toast('保存失败:' + e.message); }
+  finally { feeSettingSaving = false; if (save) save.disabled = false; }
+}
 
 /* ---------- 逾期还款提醒弹窗 ----------
    「稍后还款」只压当天,存 localStorage 不进数据库:数据库里加标记会跟着同步跑到别的设备上,
@@ -1208,7 +1274,10 @@ function updateSettle() {
   const box = document.getElementById('settleBox');
   if (on === 'spend') {
     box.classList.remove('hide');
-    const v = parseFloat(val('recAmt')) || 0, fee = v * DEFAULT_FEE_RATE;
+    const rate = getDefaultFeeRate();
+    const label = document.getElementById('recFeeRate');
+    if (label) label.textContent = feePercentText(rate) + '%';
+    const v = parseFloat(val('recAmt')) || 0, fee = v * rate;
     document.getElementById('recFee').textContent = yuan(+fee.toFixed(2));
     document.getElementById('recSettle').textContent = yuan(+(v - fee).toFixed(2));
   } else box.classList.add('hide');
@@ -1244,7 +1313,7 @@ function openRecord(id) {
     `<p class="muted" style="margin:-6px 0 10px">${esc(c.bank || c.name)} · 尾号 ${esc(c.tail || '----')}</p>` +
     `<div class="type-seg"><button class="on" data-t="spend">消费(支出)</button><button data-t="repayment">还款</button></div>` +
     `<label class="field-label">金额</label><input id="recAmt" class="big-amount-input" inputmode="decimal" placeholder="0.00" oninput="updateSettle()">` +
-    `<div class="settle-line" id="settleBox"><span>手续费率 0.25% · 手续费 <b id="recFee">¥0</b></span><span>到账 <strong id="recSettle">¥0</strong></span></div>` +
+    `<div class="settle-line" id="settleBox"><span>手续费率 <span id="recFeeRate">${feePercentText(getDefaultFeeRate())}%</span> · 手续费 <b id="recFee">¥0</b></span><span>到账 <strong id="recSettle">¥0</strong></span></div>` +
     `<div class="diff-box hide" id="diffBox"><span class="dbi" id="diffText"></span><span class="sw" id="diffSw" onclick="toggleDiffSplit()"></span></div>` +
     `<label class="field-label">日期</label><input id="recDate" class="modal-input" type="date" value="${todayStr()}" onchange="updateDiff()">` +
     `<label class="field-label">备注</label><input id="recNote" class="modal-input" placeholder="例如 超市消费">` +
@@ -1719,7 +1788,7 @@ function dbCounts() {
     return { cards: 0, transactions: 0, annualFees: 0, installments: 0, plates: 0 };
   }
 }
-function isDbEmpty() { const c = dbCounts(); return !c.cards && !c.transactions && !c.annualFees && !c.installments && !c.plates; }
+function isDbEmpty() { const c = dbCounts(); return !c.cards && !c.transactions && !c.annualFees && !c.installments && !c.plates && getDefaultFeeRate() === DEFAULT_FEE_RATE; }
 function dbSummary() {
   const c = dbCounts();
   return `${c.cards} 张卡片、${c.transactions} 条流水、${c.annualFees} 条年费记录、${c.installments} 条分期、${c.plates} 个码牌`;
@@ -1898,13 +1967,16 @@ function summarizeDb(source) {
     let plates = [];
     try { plates = allFrom(source, 'SELECT id,name,owner,lastWay,lastUsedAt FROM plates ORDER BY id'); }
     catch (e) { plates = []; }  // 老备份没有码牌表
+    const defaultFeeRate = getDefaultFeeRate(source);
+    // 旧库未设置与显式保存 0.25% 视为相同，避免无意义的同步冲突。
+    const settings = [{ key: 'defaultFeeRate', value: defaultFeeRate }];
     const totalAvail = cards.reduce((s, c) => s + Number(c.available || 0), 0);
     const lastTx = txs.reduce((m, t) => { const d = String(t.date || ''); return d > m ? d : m; }, '');
     return {
-      ok: true, empty: !cards.length && !txs.length && !afs.length && !insts.length && !plates.length,
+      ok: true, empty: !cards.length && !txs.length && !afs.length && !insts.length && !plates.length && defaultFeeRate === DEFAULT_FEE_RATE,
       cards: cards.length, transactions: txs.length, annualFees: afs.length, installments: insts.length, plates: plates.length,
-      totalAvail, lastTx, canon: JSON.stringify({ cards, txs, afs, insts, plates }),
-      raw: { cards, txs, afs, insts, plates }
+      totalAvail, lastTx, defaultFeeRate, canon: JSON.stringify({ cards, txs, afs, insts, plates, settings }),
+      raw: { cards, txs, afs, insts, plates, settings }
     };
   } catch (e) { return { ok: false, err: e.message }; }
 }
@@ -1950,7 +2022,8 @@ function computeDiffs(L, C) {
     diffRecords(L.raw.txs, C.raw.txs, r => r.id, t => `#${t.id} ${t.date || ''} ${TXTYPE(t.type)}`.trim(), txFields, '流水'),
     diffRecords(L.raw.afs, C.raw.afs, r => r.cardId + ':' + r.id, f => `卡#${f.cardId} 规则#${f.id}`, afFields, '年费'),
     diffRecords(L.raw.insts || [], C.raw.insts || [], r => r.cardId + ':' + r.id, n => `卡#${n.cardId} ${n.name || '分期'}`, instFields, '分期'),
-    diffRecords(L.raw.plates || [], C.raw.plates || [], r => r.id, p => `${p.name || '#' + p.id}`, plateFields, '码牌')
+    diffRecords(L.raw.plates || [], C.raw.plates || [], r => r.id, p => `${p.name || '#' + p.id}`, plateFields, '码牌'),
+    diffRecords(L.raw.settings || [], C.raw.settings || [], r => r.key, () => '消费手续费率', [['value', '费率', v => feePercentText(Number(v)) + '%']], '设置')
   );
 }
 function renderDiffList(diffs) {
@@ -1976,6 +2049,7 @@ function showSyncConflict(L, C, cloudBytes, sha = null) {
     conflictRow('年费记录', L.annualFees + ' 条', C.annualFees + ' 条') +
     conflictRow('分期', (L.installments || 0) + ' 条', (C.installments || 0) + ' 条') +
     conflictRow('码牌', (L.plates || 0) + ' 个', (C.plates || 0) + ' 个') +
+    conflictRow('消费手续费率', feePercentText(L.defaultFeeRate) + '%', feePercentText(C.defaultFeeRate) + '%') +
     conflictRow('可用额度合计', money(L.totalAvail), money(C.totalAvail)) +
     conflictRow('最近流水', L.lastTx || '—', C.lastTx || '—');
   const diffs = computeDiffs(L, C);

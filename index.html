@@ -48,6 +48,9 @@
 </section>
 
 <section class="page" data-page="settings">
+<div class="settings-group"><p class="eyebrow">记账设置</p>
+<button class="setting-row" onclick="openFeeSetting()"><span class="setting-icon blue">%</span><span>消费手续费率</span><b id="feeRateLabel">0.25%</b><span class="chevron">›</span></button>
+</div>
 <div class="settings-group"><p class="eyebrow">数据备份</p>
 <button class="setting-row" onclick="openSync()"><span class="setting-icon green">☁</span><span>备份与同步</span><b id="syncTime">未同步</b><span class="chevron">›</span></button>
 <button class="setting-row" onclick="openBackupCfg()"><span class="setting-icon blue">⚙</span><span>备份设置(GitHub 仓库 / 令牌)</span><span class="chevron">›</span></button>
@@ -123,7 +126,7 @@ if (/(\?|&)diag/.test(location.search)) {
 
 <script src="./vendor/sql-wasm.js"></script>
 <script src="./seed-data.js"></script>
-<script src="./app.js?v=20261016b"></script>
+<script src="./app.js?v=20261114a"></script>
 <script>
 // 已切换为普通联网网页：不再注册 Service Worker，也不依赖离线缓存。
 // 清理手机上旧版本留下的 Service Worker 和 Cache Storage，避免继续显示旧页面。
