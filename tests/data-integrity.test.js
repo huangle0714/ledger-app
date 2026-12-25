@@ -678,6 +678,9 @@ test('流水查询：用持卡人或尾号筛选两类差额，日期和指定�
   query({qSearch:'不存在的卡片'},'diff');
   assert.equal(elements.qCount.textContent,'0 笔');
   assert.match(elements.qList.innerHTML,/没有匹配的差额/);
+  query({qSearch:'测试甲',qFrom:'2026-10-14',qTo:'2026-10-12'},'diff');
+  assert.equal(elements.qCount.textContent,'0 笔');
+  assert.match(elements.qList.innerHTML,/开始日期不能晚于结束日期/);
   assert.equal(elements.qRepayDiff.textContent,'¥0');
   assert.equal(elements.qBillDiff.textContent,'¥0');
 });

@@ -2017,13 +2017,19 @@ const QUERY_MODES = [['all', '全部流水'], ['diff', '全部差额'], ['repay'
 function openQuery() {
   const cs = getCards();
   setModal('流水查询',
+    `<form id="qForm">` +
     `<div id="qMode" class="type-seg query-modes" role="group" aria-label="流水类型">${QUERY_MODES.map(([mode, label], i) => `<button type="button" value="${mode}" aria-pressed="${!i}" onclick="setQueryMode(this)">${label}</button>`).join('')}</div>` +
-    `<label class="field-label" for="qSearch">姓名或卡号后四位</label><input id="qSearch" class="modal-input" type="search" placeholder="输入持卡人姓名或卡号后四位" autocomplete="off" oninput="if (!event.isComposing) runQuery()" oncompositionend="runQuery()">` +
-    `<label class="field-label" for="qCard">选择卡片</label><select id="qCard" class="modal-input" onchange="runQuery()"><option value="">全部卡片</option>${cs.map(c => `<option value="${c.id}">${esc(c.user ? c.user + ' · ' : '')}${esc(c.bank || c.name)} · 尾号 ${esc(c.tail || '----')}</option>`).join('')}</select>` +
-    `<div class="field-label">日期范围</div><div class="query-bar"><input id="qFrom" class="modal-input" type="date" aria-label="开始日期" onchange="runQuery()"><input id="qTo" class="modal-input" type="date" aria-label="结束日期" onchange="runQuery()"></div>` +
+    `<label class="field-label" for="qSearch">姓名或卡号后四位</label><input id="qSearch" class="modal-input" type="search" placeholder="输入持卡人姓名或卡号后四位" autocomplete="off" enterkeyhint="search">` +
+    `<label class="field-label" for="qCard">选择卡片</label><select id="qCard" class="modal-input"><option value="">全部卡片</option>${cs.map(c => `<option value="${c.id}">${esc(c.user ? c.user + ' · ' : '')}${esc(c.bank || c.name)} · 尾号 ${esc(c.tail || '----')}</option>`).join('')}</select>` +
+    `<div class="field-label">日期范围</div><div class="query-bar"><input id="qFrom" class="modal-input" type="date" aria-label="开始日期"><input id="qTo" class="modal-input" type="date" aria-label="结束日期"></div>` +
+    `<button class="primary-action" type="submit">查询</button></form>` +
     `<div class="query-sum" id="qNormalSummary"><div><span>支出合计</span><strong class="out" id="qOut">¥0</strong></div><div><span>还款合计</span><strong class="pay" id="qPay">¥0</strong></div></div>` +
     `<div class="query-sum" id="qDiffSummary" hidden><div id="qRepayGroup"><span>还款差额小计</span><strong id="qRepayDiff">¥0</strong></div><div id="qBillGroup"><span>分期差额小计</span><strong id="qBillDiff">¥0</strong></div></div>` +
     `<div class="flow-head"><h3>结果</h3><span class="flow-day" id="qCount" role="status">0 笔</span></div><div class="flow-list" id="qList"></div>`);
+  document.getElementById('qForm').addEventListener('submit', event => {
+    event.preventDefault();
+    runQuery();
+  });
   runQuery();
 }
 function setQueryMode(button) {
@@ -2042,7 +2048,8 @@ function runQuery() {
     normalizeQueryText(c.user).includes(keyword) || normalizeQueryText(c.tail).includes(keyword)
   ).map(c => c.id)) : null;
   let out = 0, pay = 0, repayDiff = 0, billDiff = 0;
-  const rows = allTx().filter(x => {
+  const invalidRange = f && t && f > t;
+  const rows = invalidRange ? [] : allTx().filter(x => {
     if (cardSel && String(x.cardId) !== cardSel) return false;
     if (matchingCards && !matchingCards.has(x.cardId)) return false;
     if (f && x.date < f) return false;
@@ -2071,8 +2078,9 @@ function runQuery() {
   get('qOut').textContent = yuan(out);
   get('qPay').textContent = yuan(pay);
   get('qCount').textContent = rows.length + ' 笔';
+  const empty = invalidRange ? '开始日期不能晚于结束日期' : mode === 'all' ? '没有匹配的流水' : '没有匹配的差额';
   get('qList').innerHTML = rows.length ? rows.map(x => flowItemHTML(x, false, cards.get(x.cardId) || {})).join('')
-    : `<div class="flow-empty">没有匹配的${mode === 'all' ? '流水' : '差额'}</div>`;
+    : `<div class="flow-empty">${empty}</div>`;
 }
 
 /* ---------- 排序 ---------- */
