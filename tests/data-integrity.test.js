@@ -630,6 +630,58 @@ test('账单分期：前几期填银行本金，按比例分摊差额，手续�
   assert.equal(ctx.getCard(1).available, before - 12);
 });
 
+test('流水查询：用持卡人或尾号筛选两类差额，日期和指定卡可叠加', async t => {
+  const { ctx, elements, setForm } = app(t);
+  ctx.run("UPDATE cards SET user='测试甲', tail='0123' WHERE id=1");
+  await ctx.addCard({user:'测试甲', bank:'另一银行', tail:'4567', fixed:10000});
+  await ctx.addCard({user:'测试乙', bank:'第三银行', tail:'0123', fixed:10000});
+  const addFor = (id, type, date, amount, note, limitAmount) => ctx.addTransaction(id, {type,date,amount,note,limitAmount});
+  await addFor(1,'repayment','2026-10-12',12.37,'还款差额',0);
+  await addFor(1,'installment_diff','2026-10-13',7.03,'分期差额',0);
+  await addFor(1,'repayment','2026-10-13',120,'额度已手改',0);
+  await addFor(1,'spend','2026-10-13',60,'还款差额',0);
+  await addFor(2,'repayment','2026-10-14',3.15,'还款差额',0);
+  await addFor(3,'installment_diff','2026-10-14',4.2,'分期差额',0);
+  let mode = 'all';
+  elements.qMode = {querySelector: () => ({value:mode})};
+  for (const id of ['qNormalSummary','qDiffSummary','qRepayGroup','qBillGroup','qOut','qPay','qRepayDiff','qBillDiff','qCount','qList']) elements[id] = {};
+  function query(filter, nextMode) {
+    mode = nextMode;
+    setForm(filter);
+    ctx.runQuery();
+  }
+  query({qSearch:'测试甲'},'all');
+  assert.equal(elements.qCount.textContent,'5 笔');
+  assert.equal(elements.qOut.textContent,'¥60');
+  assert.equal(elements.qPay.textContent,'¥135.52');
+  assert.equal(elements.qDiffSummary.hidden,true);
+  query({qSearch:'测试 甲'},'diff');
+  assert.equal(elements.qCount.textContent,'3 笔');
+  assert.equal(elements.qRepayDiff.textContent,'¥15.52');
+  assert.equal(elements.qBillDiff.textContent,'¥7.03');
+  assert.equal(elements.qNormalSummary.hidden,true);
+  assert.equal(elements.qDiffSummary.hidden,false);
+  assert.doesNotMatch(elements.qList.innerHTML,/额度已手改|测试乙/);
+  query({qSearch:'０１２３'},'bill');
+  assert.equal(elements.qCount.textContent,'2 笔');
+  assert.equal(elements.qBillDiff.textContent,'¥11.23');
+  assert.equal(elements.qRepayGroup.hidden,true);
+  assert.match(elements.qList.innerHTML,/测试乙/);
+  query({qSearch:'0123',qCard:'1',qFrom:'2026-10-13',qTo:'2026-10-13'},'diff');
+  assert.equal(elements.qCount.textContent,'1 笔');
+  assert.equal(elements.qRepayDiff.textContent,'¥0');
+  assert.equal(elements.qBillDiff.textContent,'¥7.03');
+  query({qSearch:'测试甲',qTo:'2026-10-12'},'repay');
+  assert.equal(elements.qCount.textContent,'1 笔');
+  assert.equal(elements.qRepayDiff.textContent,'¥12.37');
+  assert.equal(elements.qBillGroup.hidden,true);
+  query({qSearch:'不存在的卡片'},'diff');
+  assert.equal(elements.qCount.textContent,'0 笔');
+  assert.match(elements.qList.innerHTML,/没有匹配的差额/);
+  assert.equal(elements.qRepayDiff.textContent,'¥0');
+  assert.equal(elements.qBillDiff.textContent,'¥0');
+});
+
 test('分期差额和还款差额独立留档，同一笔银行还款只抵扣账本应还', async t => {
   const { ctx, setForm, elements } = await billApp(t);
   const before = ctx.getCard(1).available;

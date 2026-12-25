@@ -325,6 +325,7 @@ function billCycle(c, billDate) {
    一笔钱只使用一次。上一还款日当天仍属于上一期；无对应旧消费的余额只留在
    当时那一期，不能因为历史消费缺失就推定成下一期的提前还款。差额笔不参与。
    桶由已记录流水建立，不限制只看最近三个月，因此长期欠款也不会自动消失。 */
+function isRepaymentDiff(tx) { return tx.type === 'repayment' && tx.note === '还款差额'; }
 function repaymentLedger(c, ref = todayStr(), excludeId = null) {
   if (!parseBillDay(c.billDay) || !parseRepayDate(c.repayDay)) return [];
   const bd = parseBillDay(c.billDay), buckets = new Map();
@@ -343,7 +344,7 @@ function repaymentLedger(c, ref = todayStr(), excludeId = null) {
       let bill = dateWithDay(date.getFullYear(), date.getMonth(), bd);
       if (bill < date) bill = dateWithDay(date.getFullYear(), date.getMonth() + 1, bd);
       const bucket = get(bill); bucket.due = money2(bucket.due + amount);
-    } else if (String(t.note || '') !== '还款差额') {
+    } else if (!isRepaymentDiff(t)) {
       let bill = lastBillDate(c, t.date);
       if (repayDateForBill(c, bill) < date) bill = dateWithDay(bill.getFullYear(), bill.getMonth() + 1, bd);
       payments.push({ date: t.date, id: Number(t.id || 0), amount, nominal: get(bill) });
@@ -1078,8 +1079,8 @@ function renderCards() {
   const cnt = document.getElementById('cardsCount'); if (cnt) cnt.textContent = cs.length + ' 张卡片';
   el.innerHTML = cs.length ? cardListHTML(cs) : '<div class="flow-empty">还没有卡片</div>';
 }
-function flowItemHTML(tx, tap) {
-  const card = getCard(tx.cardId) || {};
+function flowItemHTML(tx, tap, card = getCard(tx.cardId) || {}) {
+  const holder = !tap && card.user ? esc(card.user) + ' · ' : '';
   const isPay = tx.type === 'repayment', isBillDiff = tx.type === BILL_DIFF_TYPE;
   const k = isBillDiff ? 'other' : isPay ? 'pay' : 'out';
   const amt = (isPay ? 1 : -1) * Number(tx.amount || 0);
@@ -1090,7 +1091,7 @@ function flowItemHTML(tx, tap) {
      modify by huangle 日期:2026-09-18 差额语义收紧为「只留档」:limitAmount=0 不动额度,
      cycleDue 也不把它算进已还,副行改成「小额未记部分,不影响还差」;
      小标统一叫「不动额度」——原来的「额度 ¥0」容易被读成这笔金额是 0。 */
-  const isRepayDiff = isPay && String(tx.note || '') === '还款差额';
+  const isRepayDiff = isRepaymentDiff(tx);
   const isDiff = isBillDiff || isRepayDiff;
   const detail = isBillDiff ? ` · 第 ${esc(tx.instPeriod)} 期 · 仅留档，不计入应还`
     : isRepayDiff ? ' · 小额未记部分,不影响还差' : '';
@@ -1100,7 +1101,7 @@ function flowItemHTML(tx, tap) {
   return `<div class="flow-item ${tap ? 'tap' : ''}" ${tap ? `onclick="confirmDelTx(${tx.id})"` : ''}>` +
     `<span class="flow-ic ${k}">${isBillDiff ? '分' : isPay ? '↓' : '↑'}</span>` +
     `<span class="flow-main"><span class="flow-title">${esc(tx.note || (isPay ? '还款' : '消费'))}${isDiff ? '<i class="diff-chip">差额</i>' : ''}${noLim ? '<i class="diff-chip soft">不动额度</i>' : ''}</span>` +
-    `<span class="flow-meta">${esc(shortName(card.bank))}${esc(card.tail || '')} · ${esc(tx.date)}${tx.time ? ' ' + esc(tx.time) : ''}${settle}${detail}${noLim && !isDiff ? ' · 未改可用额度' : ''}</span></span>` +
+    `<span class="flow-meta">${holder}${esc(shortName(card.bank))}${esc(card.tail || '')} · ${esc(tx.date)}${tx.time ? ' ' + esc(tx.time) : ''}${settle}${detail}${noLim && !isDiff ? ' · 未改可用额度' : ''}</span></span>` +
     `<span class="flow-amt ${k}">${isBillDiff ? yuan(tx.amount) : signed(amt)}</span></div>`;
 }
 /* ---------- 码牌页(替换原「还款」页) ---------- */
@@ -2012,33 +2013,66 @@ async function reopenInstUI(id, instId) {
 }
 
 /* ---------- 流水查询 ---------- */
+const QUERY_MODES = [['all', '全部流水'], ['diff', '全部差额'], ['repay', '还款差额'], ['bill', '分期差额']];
 function openQuery() {
   const cs = getCards();
   setModal('流水查询',
-    `<label class="field-label">选择卡号</label><select id="qCard" class="modal-input" onchange="runQuery()"><option value="">全部卡片</option>${cs.map(c => `<option value="${c.id}">${esc(c.bank || c.name)} · 尾号 ${esc(c.tail || '----')}</option>`).join('')}</select>` +
-    `<label class="field-label">日期范围</label><div class="query-bar"><input id="qFrom" class="modal-input" type="date" onchange="runQuery()"><input id="qTo" class="modal-input" type="date" onchange="runQuery()"></div>` +
-    `<div class="query-sum"><div><span>支出合计</span><strong class="out" id="qOut">¥0</strong></div><div><span>还款合计</span><strong class="pay" id="qPay">¥0</strong></div></div>` +
-    `<div class="flow-head"><h3>结果</h3><span class="flow-day" id="qCount">0 笔</span></div><div class="flow-list" id="qList"></div>`);
+    `<div id="qMode" class="type-seg query-modes" role="group" aria-label="流水类型">${QUERY_MODES.map(([mode, label], i) => `<button type="button" value="${mode}" aria-pressed="${!i}" onclick="setQueryMode(this)">${label}</button>`).join('')}</div>` +
+    `<label class="field-label" for="qSearch">姓名或卡号后四位</label><input id="qSearch" class="modal-input" type="search" placeholder="输入持卡人姓名或卡号后四位" autocomplete="off" oninput="if (!event.isComposing) runQuery()" oncompositionend="runQuery()">` +
+    `<label class="field-label" for="qCard">选择卡片</label><select id="qCard" class="modal-input" onchange="runQuery()"><option value="">全部卡片</option>${cs.map(c => `<option value="${c.id}">${esc(c.user ? c.user + ' · ' : '')}${esc(c.bank || c.name)} · 尾号 ${esc(c.tail || '----')}</option>`).join('')}</select>` +
+    `<div class="field-label">日期范围</div><div class="query-bar"><input id="qFrom" class="modal-input" type="date" aria-label="开始日期" onchange="runQuery()"><input id="qTo" class="modal-input" type="date" aria-label="结束日期" onchange="runQuery()"></div>` +
+    `<div class="query-sum" id="qNormalSummary"><div><span>支出合计</span><strong class="out" id="qOut">¥0</strong></div><div><span>还款合计</span><strong class="pay" id="qPay">¥0</strong></div></div>` +
+    `<div class="query-sum" id="qDiffSummary" hidden><div id="qRepayGroup"><span>还款差额小计</span><strong id="qRepayDiff">¥0</strong></div><div id="qBillGroup"><span>分期差额小计</span><strong id="qBillDiff">¥0</strong></div></div>` +
+    `<div class="flow-head"><h3>结果</h3><span class="flow-day" id="qCount" role="status">0 笔</span></div><div class="flow-list" id="qList"></div>`);
   runQuery();
 }
+function setQueryMode(button) {
+  for (const option of button.parentElement.querySelectorAll('button')) option.setAttribute('aria-pressed', String(option === button));
+  runQuery();
+}
+function normalizeQueryText(value) {
+  return String(value ?? '').normalize('NFKC').toLowerCase().replace(/\s/g, '');
+}
 function runQuery() {
-  const cardSel = val('qCard'), f = val('qFrom'), t = val('qTo');
-  let out = 0, pay = 0;
+  const get = id => document.getElementById(id);
+  const mode = get('qMode')?.querySelector('button[aria-pressed="true"]')?.value || 'all';
+  const cardSel = val('qCard'), f = val('qFrom'), t = val('qTo'), keyword = normalizeQueryText(val('qSearch'));
+  const cards = new Map(getCards().map(c => [c.id, c]));
+  const matchingCards = keyword ? new Set([...cards.values()].filter(c =>
+    normalizeQueryText(c.user).includes(keyword) || normalizeQueryText(c.tail).includes(keyword)
+  ).map(c => c.id)) : null;
+  let out = 0, pay = 0, repayDiff = 0, billDiff = 0;
   const rows = allTx().filter(x => {
     if (cardSel && String(x.cardId) !== cardSel) return false;
+    if (matchingCards && !matchingCards.has(x.cardId)) return false;
     if (f && x.date < f) return false;
     if (t && x.date > t) return false;
-    return true;
+    const kind = x.type === BILL_DIFF_TYPE ? 'bill' : isRepaymentDiff(x) ? 'repay' : '';
+    return mode === 'all' || (mode === 'diff' ? !!kind : mode === kind);
   });
-  rows.forEach(x => {
-    if (x.type === BILL_DIFF_TYPE) return;
-    if (x.type === 'repayment') pay += Number(x.amount);
-    else out += x.sourceBill ? txLimitAmount(x) : Number(x.amount);
-  });
-  document.getElementById('qOut').textContent = yuan(out);
-  document.getElementById('qPay').textContent = yuan(pay);
-  document.getElementById('qCount').textContent = rows.length + ' 笔';
-  document.getElementById('qList').innerHTML = rows.length ? rows.map(x => flowItemHTML(x, false)).join('') : '<div class="flow-empty">没有匹配的流水</div>';
+  if (mode === 'all') {
+    for (const x of rows) {
+      if (x.type === BILL_DIFF_TYPE) continue;
+      if (x.type === 'repayment') pay += Number(x.amount);
+      else out += x.sourceBill ? txLimitAmount(x) : Number(x.amount);
+    }
+  } else {
+    for (const x of rows) {
+      if (x.type === BILL_DIFF_TYPE) billDiff = money2(billDiff + x.amount);
+      else repayDiff = money2(repayDiff + x.amount);
+    }
+    get('qRepayGroup').hidden = mode === 'bill';
+    get('qBillGroup').hidden = mode === 'repay';
+    get('qRepayDiff').textContent = yuan(repayDiff);
+    get('qBillDiff').textContent = yuan(billDiff);
+  }
+  if (get('qNormalSummary')) get('qNormalSummary').hidden = mode !== 'all';
+  if (get('qDiffSummary')) get('qDiffSummary').hidden = mode === 'all';
+  get('qOut').textContent = yuan(out);
+  get('qPay').textContent = yuan(pay);
+  get('qCount').textContent = rows.length + ' 笔';
+  get('qList').innerHTML = rows.length ? rows.map(x => flowItemHTML(x, false, cards.get(x.cardId) || {})).join('')
+    : `<div class="flow-empty">没有匹配的${mode === 'all' ? '流水' : '差额'}</div>`;
 }
 
 /* ---------- 排序 ---------- */
