@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS installments(
   perPrincipal REAL, perFee REAL, startDate TEXT,
   occupyLimit INTEGER NOT NULL DEFAULT 0, status TEXT, note TEXT,
   feeMode TEXT, monthRate REAL,
+  sourceBill TEXT, transferDate TEXT, anchorDay INTEGER, firstAmounts TEXT,
   PRIMARY KEY(cardId, id));
 CREATE TABLE IF NOT EXISTS plates(
   id INTEGER PRIMARY KEY, name TEXT, owner TEXT, lastWay TEXT, lastUsedAt TEXT);
@@ -163,7 +164,8 @@ function migrate(target) {
   target.exec(SCHEMA);
   addCols(target, 'transactions', [['limitAmount', 'REAL'], ['instId', 'INTEGER'], ['instPeriod', 'INTEGER'], ['availableDelta', 'REAL']]);
   /* feeMode 空 = flat(等本等息),老数据行为一个数都不变 */
-  addCols(target, 'installments', [['feeMode', 'TEXT'], ['monthRate', 'REAL']]);
+  addCols(target, 'installments', [['feeMode', 'TEXT'], ['monthRate', 'REAL'],
+    ['sourceBill', 'TEXT'], ['transferDate', 'TEXT'], ['anchorDay', 'INTEGER'], ['firstAmounts', 'TEXT']]);
 }
 
 function seedFrom(data, target = db) {
@@ -181,10 +183,11 @@ function seedFrom(data, target = db) {
     [t.id, t.cardId, t.date, t.time, t.createdAt, Number(t.amount || 0), t.note, t.type, t.type === 'repayment' ? null : Number(t.feeRate != null ? t.feeRate : DEFAULT_FEE_RATE),
      t.limitAmount != null ? Number(t.limitAmount) : null, t.instId != null ? Number(t.instId) : null, t.instPeriod != null ? Number(t.instPeriod) : null, t.availableDelta != null ? Number(t.availableDelta) : null]));
   (data.installments || []).forEach(n => run(
-    `INSERT INTO installments(id,cardId,name,principal,periods,postedBase,perPrincipal,perFee,startDate,occupyLimit,status,note,feeMode,monthRate) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO installments(id,cardId,name,principal,periods,postedBase,perPrincipal,perFee,startDate,occupyLimit,status,note,feeMode,monthRate,sourceBill,transferDate,anchorDay,firstAmounts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [n.id, n.cardId, n.name, Number(n.principal || 0), Number(n.periods || 1), Number(n.postedBase || 0),
      Number(n.perPrincipal || 0), Number(n.perFee || 0), n.startDate, n.occupyLimit ? 1 : 0, n.status || 'active', n.note || '',
-     n.feeMode === 'declining' ? 'declining' : 'flat', Number(n.monthRate || 0)]));
+     n.feeMode === 'declining' ? 'declining' : 'flat', Number(n.monthRate || 0),
+     n.sourceBill || null, n.transferDate || null, n.anchorDay || null, n.firstAmounts || null]));
   (data.plates || []).forEach(p => run(
     `INSERT INTO plates(id,name,owner,lastWay,lastUsedAt) VALUES(?,?,?,?,?)`,
     [p.id, p.name || '', p.owner || '', p.lastWay || '', p.lastUsedAt || '']));
@@ -324,13 +327,13 @@ function billCycle(c, billDate) {
   const prevBill = dateWithDay(billDate.getFullYear(), billDate.getMonth() - 1, bd);
   return { bill: fmtDate(billDate), prevBill: fmtDate(prevBill),
     prevRepay: fmtDate(repayDateForBill(c, prevBill)), repay: fmtDate(repayDateForBill(c, billDate)),
-    due: 0, paid: 0, remain: 0, need: 0 };
+    due: 0, paid: 0, transferred: 0, remain: 0, need: 0 };
 }
 /* 按日期把真实还款分配给旧账，再分配给当时已进入还款窗口的后续账单。
    一笔钱只使用一次。上一还款日当天仍属于上一期；无对应旧消费的余额只留在
    当时那一期，不能因为历史消费缺失就推定成下一期的提前还款。差额笔不参与。
    桶由已记录流水建立，不限制只看最近三个月，因此长期欠款也不会自动消失。 */
-function repaymentLedger(c, ref = todayStr()) {
+function repaymentLedger(c, ref = todayStr(), excludeId = null) {
   if (!parseBillDay(c.billDay) || !parseRepayDate(c.repayDay)) return [];
   const bd = parseBillDay(c.billDay), buckets = new Map();
   const get = date => {
@@ -353,18 +356,28 @@ function repaymentLedger(c, ref = todayStr()) {
       payments.push({ date: t.date, id: Number(t.id || 0), amount, nominal: get(bill) });
     }
   });
+  // 只抵减转出的这张账单。已结清的分期仍是历史转出，删除整笔才撤销。
+  // 对转分期之前的还款做拆分时，仍以还款当天的账单为准。
+  if (db) {
+    for (const n of all('SELECT * FROM installments WHERE cardId=? AND sourceBill IS NOT NULL AND transferDate<=?', [c.id, ref])) {
+      if (n.id === excludeId || installmentError(n)) continue;
+      const bucket = buckets.get(n.sourceBill);
+      if (bucket) bucket.transferred = money2(bucket.transferred + n.principal);
+    }
+  }
+  const outstanding = b => Math.max(0, money2(b.due - b.transferred - b.paid));
   const cycles = [...buckets.values()].sort((a, b) => a.bill.localeCompare(b.bill));
   payments.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id).forEach(p => {
     let left = p.amount;
     for (const b of cycles) {
       if (b.prevRepay >= p.date) break;
-      const applied = Math.min(left, Math.max(0, money2(b.due - b.paid)));
+      const applied = Math.min(left, outstanding(b));
       b.paid = money2(b.paid + applied); left = money2(left - applied);
       if (left <= 0) break;
     }
     if (left > 0) p.nominal.paid = money2(p.nominal.paid + left);
   });
-  cycles.forEach(b => { b.remain = b.need = Math.max(0, money2(b.due - b.paid)); });
+  cycles.forEach(b => { b.remain = b.need = outstanding(b); });
   return cycles;
 }
 function cycleDue(c, billDate, ref) {
@@ -403,7 +416,12 @@ function getCards() { return all('SELECT * FROM cards ORDER BY id'); }
 function getCard(id) { const r = all('SELECT * FROM cards WHERE id=?', [id]); return r[0] || null; }
 function getFees(cardId) { return all('SELECT * FROM annual_fees WHERE cardId=? ORDER BY id', [cardId]); }
 function getTx(cardId) { return all('SELECT * FROM transactions WHERE cardId=? ORDER BY date DESC, id DESC', [cardId]); }
-function allTx() { return all('SELECT * FROM transactions ORDER BY date DESC, id DESC'); }
+// 支出统计只计算一次原消费。转分期的本金在逐期流水展示，新增支出只有手续费。
+function allTx(cardId = null) {
+  return all(`SELECT t.*, i.sourceBill FROM transactions t
+    LEFT JOIN installments i ON i.cardId=t.cardId AND i.id=t.instId
+    ${cardId == null ? '' : 'WHERE t.cardId=?'} ORDER BY t.date DESC, t.id DESC`, cardId == null ? [] : [cardId]);
+}
 function getInsts(cardId) { return all('SELECT * FROM installments WHERE cardId=? ORDER BY id', [cardId]); }
 function getInst(cardId, id) { const r = all('SELECT * FROM installments WHERE cardId=? AND id=?', [cardId, id]); return r[0] || null; }
 function allInsts() { return all('SELECT * FROM installments ORDER BY cardId, id'); }
@@ -623,9 +641,59 @@ function instPeriodDate(n, k) {
   const anchor = Math.min(Math.max(1, Number(n.periods || 1)), Math.max(0, Number(n.postedBase || 0)) + 1);
   const d = parseDate(n.startDate);
   if (isNaN(d.getTime())) return null;
+  // 31 号出账的卡首期可能是 2/28，3 月仍要在 31 号入账。
+  if (n.sourceBill) return fmtDate(dateWithDay(d.getFullYear(), d.getMonth() + k - 1, n.anchorDay));
   return fmtDate(addMonthsClamped(d, k - anchor));
 }
+// 账单分期从已出账、尚未还清的这一期转出，不把历史逾期或未出账消费一起转走。
+function billContext(c, excludeId = null) {
+  const ref = todayStr(), day = parseBillDay(c.billDay);
+  if (!day || day > 31 || !parseRepayDate(c.repayDay)) return { error: '请先设置账单日和还款日' };
+  const bill = lastBillDate(c, ref), sourceBill = fmtDate(bill);
+  const cycle = repaymentLedger(c, ref, excludeId).find(b => b.bill === sourceBill);
+  const limit = cycle && !limitBackFull(c) ? cycle.need : 0;
+  const next = fmtDate(dateWithDay(bill.getFullYear(), bill.getMonth() + 1, day));
+  return { sourceBill, day, limit, next };
+}
+function validBillDate(s) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) && fmtDate(parseDate(s)) === s;
+}
+function billStartDay(start, day) {
+  const d = parseDate(start);
+  return fmtDate(dateWithDay(d.getFullYear(), d.getMonth(), day)) === start ? day : d.getDate();
+}
+function billMoney(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 &&
+    Number.isSafeInteger(Math.round(value * 100)) && money2(value) === value;
+}
+// firstAmounts 只存手填的前几期（元）。余款按分均摊，末期吸收尾差。
+function billAllocation(n) {
+  const count = n.periods;
+  if (!Number.isInteger(count) || count < 2 || count > 1200) return { error: '总期数须为 2 到 1200 的整数' };
+  if (!billMoney(n.principal) || !n.principal) return { error: '请输入分期总额，最多两位小数' };
+  if (!billMoney(n.perFee)) return { error: '请输入每期手续费，最多两位小数' };
+  if (!validBillDate(n.sourceBill) || !validBillDate(n.transferDate) || n.transferDate < n.sourceBill ||
+      !validBillDate(n.startDate) || n.startDate <= n.sourceBill) return { error: '首期入账日须晚于原账单日' };
+  if (!Number.isInteger(n.anchorDay) || n.anchorDay < 1 || n.anchorDay > 31 || billStartDay(n.startDate, n.anchorDay) !== n.anchorDay ||
+      !n.occupyLimit || n.feeMode !== 'flat' || n.postedBase !== 0) return { error: '账单分期参数异常' };
+  let first;
+  try { first = JSON.parse(n.firstAmounts); } catch (_) { first = null; }
+  if (!Array.isArray(first) || first.length >= count) return { error: '请至少留一期自动均分' };
+  let cents = Math.round(n.principal * 100);
+  for (let i = 0; i < first.length; i++) {
+    if (!billMoney(first[i]) || !first[i]) return { error: `请填写第 ${i + 1} 期本金，最多两位小数` };
+    cents -= Math.round(first[i] * 100);
+  }
+  const rest = count - first.length;
+  if (cents < rest) return { error: '剩余金额不足，请为后续每期至少保留 0.01 元' };
+  let per = Math.round(cents / rest);
+  if (per * (rest - 1) >= cents) per = Math.floor(cents / rest);
+  const last = cents - per * (rest - 1);
+  return { first, rest, balance: cents / 100, per: per / 100, last: last / 100,
+    principalAt: k => k <= first.length ? first[k - 1] : (k === count ? last : per) / 100 };
+}
 function installmentError(n) {
+  if (n.sourceBill != null) return billAllocation(n).error || '';
   const p = Number(n.principal), count = Number(n.periods);
   if (!Number.isFinite(p) || p <= 0) return '总本金必须大于 0';
   if (!Number.isInteger(count) || count < 1 || count > 1200) return '总期数须为 1 到 1200 的整数';
@@ -636,7 +704,8 @@ function installmentError(n) {
   return '';
 }
 function instInfo(n) {
-  const error = installmentError(n);
+  const split = n.sourceBill != null ? billAllocation(n) : null;
+  const error = split ? split.error : installmentError(n);
   if (error) {
     const periods = Number.isInteger(Number(n.periods)) && Number(n.periods) > 0 ? Number(n.periods) : 1;
     const posted = instPosted({ ...n, periods });
@@ -648,9 +717,9 @@ function instInfo(n) {
   const declining = n.feeMode === 'declining';
   const monthRate = Number(n.monthRate || 0);
   const perFee = money2(n.perFee || 0);
-  const perP = Number(n.perPrincipal) > 0 ? money2(n.perPrincipal) : money2(principal / periods);
+  const perP = split ? split.per : Number(n.perPrincipal) > 0 ? money2(n.perPrincipal) : money2(principal / periods);
   // 末期本金兜掉除不尽的尾差,保证累计本金恰好等于总本金
-  const periodPrincipal = k => (k >= periods ? money2(principal - perP * (periods - 1)) : perP);
+  const periodPrincipal = split ? split.principalAt : k => (k >= periods ? money2(principal - perP * (periods - 1)) : perP);
   /* 等额本金:当期利息 = 期初剩余本金 x 月利率(不按天),越还越少;
      等本等息:每期同一个数,一直按总本金收。
      小额分期当期利息不足一分时会出现连续多期 0.00,银行也是这样,不当异常处理。 */
@@ -672,7 +741,8 @@ function instInfo(n) {
   const posted = instPosted(n);
   const remain = Math.max(0, periods - posted);
   const closed = n.status === 'closed' || remain <= 0;
-  const paidP = Math.min(principal, money2(perP * posted));
+  const paidP = split ? money2(plan.slice(0, posted).reduce((sum, row) => sum + row.p, 0))
+    : Math.min(principal, money2(perP * posted));
   const leftP = money2(Math.max(0, principal - paidP));
   const nextK = Math.min(periods, posted + 1);
   const cur = plan[nextK - 1];
@@ -680,14 +750,14 @@ function instInfo(n) {
   let pendingFee = 0;
   for (let k = posted + 1; k <= periods; k++) pendingFee = money2(pendingFee + plan[k - 1].f);
   /* 等本等息的现金流沿用原来的算法(principal/periods + perFee),保证老数据年化一个数都不变 */
-  const pays = declining ? plan.map(x => x.pay) : new Array(periods).fill(money2(principal / periods + perFee));
+  const pays = declining || split ? plan.map(x => x.pay) : new Array(periods).fill(money2(principal / periods + perFee));
   return {
     periods, principal, declining, monthRate, perFee, perP, posted, remain, closed, paidP, leftP, nextK, nextDate, plan,
     curFee: cur.f, perPay: cur.pay, firstPay: plan[0].pay, lastPay: plan[periods - 1].pay,
     feeTotal, pendingFee, payTotal: money2(principal + feeTotal),
     rate: instIRR(principal, pays),
     pct: Math.min(100, Math.max(0, posted / periods * 100)),
-    periodPrincipal, periodFee
+    periodPrincipal, periodFee, split
   };
 }
 /* 卡片维度汇总:待入账本金 + 占额度型的已占本金 */
@@ -711,8 +781,73 @@ function cardInstSummary(cardId) {
   return out;
 }
 
+// 新增和修改共用同一套校验。原始消费已经占用额度，后续入账仅手续费改变可用额度。
+function billInstDraft(context, input) {
+  return {
+    name: '当期账单分期', sourceBill: context.sourceBill, transferDate: todayStr(),
+    principal: input.principal, periods: input.periods, postedBase: 0,
+    perFee: input.perFee, feeMode: 'flat', occupyLimit: 1, status: 'active',
+    startDate: input.startDate, anchorDay: billStartDay(input.startDate, context.day),
+    firstAmounts: JSON.stringify(input.firstAmounts)
+  };
+}
+function writeBillInst(n) {
+  run(`INSERT OR REPLACE INTO installments
+    (id,cardId,name,principal,periods,postedBase,perPrincipal,perFee,startDate,occupyLimit,status,note,feeMode,monthRate,sourceBill,transferDate,anchorDay,firstAmounts)
+    VALUES(?,?,?,?,?,0,?,?,?,1,?,?,'flat',0,?,?,?,?)`,
+    [n.id, n.cardId, n.name, n.principal, n.periods, n.perPrincipal, n.perFee, n.startDate, n.status,
+     n.note || '', n.sourceBill, n.transferDate, n.anchorDay, n.firstAmounts]);
+}
+let billSaving = false;
+async function saveBillInst(cardId, instId, input) {
+  ensureWritable();
+  if (billSaving) throw new Error('正在保存账单分期');
+  const card = getCard(cardId);
+  if (!card) throw new Error('卡片不存在');
+  const old = instId == null ? null : getInst(cardId, instId);
+  if (instId != null && (!old || !old.sourceBill || old.status === 'closed' || instPosted(old))) {
+    throw new Error('分期已变更或已有入账，请重新查看');
+  }
+  const context = billContext(card, instId);
+  if (context.error) throw new Error(context.error);
+  if (input.sourceBill !== context.sourceBill || (old && old.sourceBill !== context.sourceBill)) {
+    throw new Error('账单周期已变化，请重新打开当期账单');
+  }
+  const n = billInstDraft(context, input);
+  const split = billAllocation(n);
+  if (split.error) throw new Error(split.error);
+  if (n.principal > context.limit) throw new Error('分期总额不能超过本期还差 ' + yuan(context.limit));
+  n.id = old ? old.id : Number(scalar('SELECT COALESCE(MAX(id),0)+1 FROM installments WHERE cardId=?', [cardId]));
+  n.cardId = cardId;
+  n.perPrincipal = split.per;
+  if (old) n.transferDate = old.transferDate;
+  billSaving = true;
+  try {
+    const posted = atomicDb(() => {
+      writeBillInst(n);
+      return postDuePeriods(n, instInfo(n), todayStr());
+    });
+    try { await persist(); }
+    catch (e) {
+      // 此处只可能是新建或尚未入账的计划。保存失败时撤销这次写入，允许重试。
+      atomicDb(() => {
+        if (posted) {
+          run('DELETE FROM transactions WHERE cardId=? AND instId=?', [cardId, n.id]);
+          run('UPDATE cards SET available=? WHERE id=?', [card.available, cardId]);
+        }
+        if (old) writeBillInst(old);
+        else run('DELETE FROM installments WHERE cardId=? AND id=?', [cardId, n.id]);
+      });
+      resetOverdueCache();
+      throw e;
+    }
+    return posted;
+  } finally { billSaving = false; }
+}
+
 async function saveInst(cardId, instId, input) {
   ensureWritable();
+  if (instId != null && getInst(cardId, instId)?.sourceBill != null) throw new Error('请从当期账单分期修改');
   const error = installmentError(input);
   if (error) throw new Error(error);
   const periods = Math.max(1, Math.round(Number(input.periods || 1)));
@@ -758,38 +893,37 @@ async function reopenInst(cardId, instId) {
   await persist();
 }
 
+function postDuePeriods(n, info, today) {
+  if (info.closed || info.error) return 0;
+  let done = 0;
+  for (const row of info.plan) {
+    if (row.k <= info.posted || !row.date || row.date > today) continue;
+    if (scalar('SELECT 1 FROM transactions WHERE cardId=? AND instId=? AND instPeriod=?', [n.cardId, n.id, row.k])) continue;
+    insertTransaction(n.cardId, {
+      type: 'spend', date: row.date, time: '00:00', amount: row.pay,
+      note: `${n.name || '分期'} 第 ${row.k}/${info.periods} 期`, feeRate: 0,
+      limitAmount: n.occupyLimit ? row.f : null, instId: n.id, instPeriod: row.k
+    });
+    done += 1;
+  }
+  return done;
+}
+
 /* 打开页面时补记:网页没有后台进程,只能在打开时把所有已过入账日的期数一次补齐。
    按 (cardId, instId, instPeriod) 幂等,重复打开不会重复入账。 */
 async function catchUpInstallments(options = {}) {
   if (options.persist !== false) ensureWritable();
-  const rows = allInsts();
+  const rows = options.instId == null ? allInsts() : [getInst(options.cardId, options.instId)].filter(Boolean);
   if (!rows.length) return 0;
   const today = todayStr();
   let done = 0, invalid = 0;
   atomicDb(() => {
-  for (const n of rows) {
-    if (n.status === 'closed') continue;
-    if (!getCard(n.cardId)) continue;
-    const i = instInfo(n);
-    if (i.error) { invalid += 1; continue; }
-    if (i.closed) continue;
-    for (const period of i.plan) {
-      if (period.k <= i.posted || !period.date || period.date > today) continue;
-      const k = period.k;
-      const dup = Number(scalar('SELECT COUNT(*) FROM transactions WHERE cardId=? AND instId=? AND instPeriod=?', [n.cardId, n.id, k])) || 0;
-      if (dup) continue;
-      /* 本期金额按期号现算:等额本金每期利息不同,不能拿一个定额一路记下去 */
-      const pp = i.periodPrincipal(k);
-      const pf = i.periodFee(k);
-      insertTransaction(n.cardId, {
-        type: 'spend', date: period.date, time: '00:00', amount: money2(pp + pf),
-        note: `${n.name || '分期'} 第 ${k}/${i.periods} 期`, feeRate: 0,
-        limitAmount: n.occupyLimit ? pf : null,
-        instId: n.id, instPeriod: k
-      });
-      done += 1;
+    for (const n of rows) {
+      if (n.status === 'closed' || !getCard(n.cardId)) continue;
+      const info = instInfo(n);
+      if (info.error) { invalid += 1; continue; }
+      done += postDuePeriods(n, info, today);
     }
-  }
   });
   if (done && options.persist !== false) await persist();
   if (invalid) toast(`${invalid} 条分期参数异常，已暂停自动入账，请在分期中修正`);
@@ -887,7 +1021,9 @@ function flowItemHTML(tx, tap) {
   const isPay = tx.type === 'repayment';
   const k = isPay ? 'pay' : 'out';
   const amt = (isPay ? 1 : -1) * Number(tx.amount || 0);
-  const settle = isPay ? '' : ` · 到账 ${yuan(Number(tx.amount || 0) - getFeeAmount(tx))}`;
+  const settle = isPay ? '' : tx.sourceBill
+    ? ` · 本金 ${yuan(money2(tx.amount - txLimitAmount(tx)))} · 手续费 ${yuan(txLimitAmount(tx))}`
+    : ` · 到账 ${yuan(Number(tx.amount || 0) - getFeeAmount(tx))}`;
   /* 还款差额没有专门的关联字段,只按备注认出来加个「差额」小标。
      modify by huangle 日期:2026-09-18 差额语义收紧为「只留档」:limitAmount=0 不动额度,
      cycleDue 也不把它算进已还,副行改成「小额未记部分,不影响还差」;
@@ -1239,6 +1375,7 @@ function cardCycleRowsHTML(c) {
   const otherLate = !full && lt ? money2(lt.cycles.filter(b => b.bill !== cyc.bill).reduce((n, b) => n + b.need, 0)) : 0;
   const from = fmtDate(new Date(parseDate(cyc.prevBill).getTime() + 86400000));
   return `<div class="detail-row"><span>本期应还</span><strong>${yuan(cyc.due)}</strong></div>` +
+    (cyc.transferred ? `<div class="detail-row"><span>本期已转分期</span><strong>${yuan(cyc.transferred)}</strong></div>` : '') +
     `<div class="detail-row"><span>本期已还</span><strong>${yuan(cyc.paid)}</strong></div>` +
     `<div class="detail-row"><span>本期还差</span><strong>${yuan(full ? 0 : cyc.need)}${full && cyc.need > 0.01 ? ' · 额度已回满' : (otherLate ? ' · 另有逾期 ' + yuan(otherLate) : '')}</strong></div>` +
     `<div class="detail-row"><span>账单周期</span><strong>${esc(from)} ~ ${esc(cyc.bill)}</strong></div>`;
@@ -1246,7 +1383,7 @@ function cardCycleRowsHTML(c) {
 function openCard(id) {
   const c = getCard(id); if (!c) return;
   const used = cardUsed(c), pct = c.total ? Math.min(100, used / c.total * 100) : 0;
-  const fees = getFees(id), tx = getTx(id).slice(0, 8);
+  const fees = getFees(id), tx = allTx(id).slice(0, 8);
   const feeState = fees.length ? `${fees.length} 条规则` : '未设置';
   setModal('卡片详情',
     `<div class="detail-hero"><span class="bank-mark ${markColor(c.bank)}">${esc(shortName(c.bank))}</span><div><strong>${esc(c.bank || c.name)}</strong><span>${esc(c.name || '')} · 尾号 ${esc(c.tail || '----')}${c.user ? ' · ' + esc(c.user) : ''}</span></div></div>` +
@@ -1355,6 +1492,11 @@ async function saveRecord(id) {
 function confirmDelTx(id) {
   const record = all('SELECT * FROM transactions WHERE id=?', [id])[0];
   if (!record) return;
+  if (record.instId && getInst(record.cardId, record.instId)?.sourceBill) {
+    openEditInst(record.cardId, record.instId);
+    toast('账单分期按整笔管理，避免缺少某一期');
+    return;
+  }
   const legacy = needsBalanceCheck(record);
   const message = legacy ? '删除这笔旧版流水？当时实际额度变动未记录，将保持当前可用额度；删除后请按银行余额核对并修改额度。' : '删除这笔流水?额度会按实际变动反算恢复。';
   if (window.confirm(message)) {
@@ -1423,8 +1565,9 @@ function instRowHTML(cardId, n) {
   const tag = i.closed ? '<span class="inst-tag done">已结清</span>'
     : (n.occupyLimit ? '<span class="inst-tag occupy">占用额度</span>' : '<span class="inst-tag">不占额度</span>');
   /* 计息方式标签和占额度标签并列:两种混在一张卡上时一眼能分开 */
-  const modeTag = i.closed ? '' : (i.declining ? '<span class="inst-tag dec">等额本金</span>' : '<span class="inst-tag flat">等本等息</span>');
+  const modeTag = i.closed ? '' : i.split ? `<span class="inst-tag flat">${i.split.first.length ? '自定义' : '均分'}</span>` : (i.declining ? '<span class="inst-tag dec">等额本金</span>' : '<span class="inst-tag flat">等本等息</span>');
   const sub = i.closed ? `本金 ${yuan(i.principal)} · 共 ${i.periods} 期`
+    : i.split ? `${n.sourceBill} 账单 · 第 ${i.nextK} 期本金 ${yuan(i.plan[i.nextK - 1].p)}${i.perFee ? ' ＋ 手续费 ' + yuan(i.perFee) : ''}`
     : (i.declining
       ? `每期 ${yuan(i.perP)} ＋ 利息 ${yuan(i.curFee)}（本期）· 年化 ${annualPct(i.monthRate).toFixed(2)}%`
       : `每期 ${yuan(i.perP)} ＋ 利息 ${yuan(i.perFee)}`);
@@ -1441,12 +1584,159 @@ function openInsts(id) {
   const c = getCard(id); if (!c) return;
   const rows = getInsts(id);
   const list = rows.length ? rows.map(n => instRowHTML(id, n)).join('') : '<div class="flow-empty">该卡未设置分期</div>';
+  const bill = billContext(c);
+  const hint = bill.error || (bill.limit ? '本期还差 ' + yuan(bill.limit) + ' · 可选免息' : '本期暂无待还金额');
   setModal('分期',
-    (lastCatchUp ? `<div class="autopost"><span class="ap-ic">✓</span><span class="ap-tx">本次打开自动补记了 ${lastCatchUp} 期分期入账，已从对应卡片的可用额度中扣减。</span></div>` : '') +
+    (lastCatchUp ? `<div class="autopost"><span class="ap-ic">✓</span><span class="ap-tx">自动补记了 ${lastCatchUp} 期分期，额度按各笔分期规则处理。</span></div>` : '') +
     `<p class="muted" style="margin:-6px 0 12px">${esc(c.bank || c.name)} · 尾号 ${esc(c.tail || '----')} — 点任意一笔可编辑或查看逐期计划；到入账日打开网页会自动记账</p>` +
     list +
     (rows.length ? `<div class="rate-legend"><em>档位</em><span class="rate-chip free">免息</span><span class="rate-chip low">&lt; 8%</span><span class="rate-chip mid">8 ~ 15%</span><span class="rate-chip high">≥ 15%</span></div>` : '') +
-    `<button class="add-rule" onclick="openAddInst(${id})">＋ 新增分期</button>`);
+    `<button class="add-rule" onclick="openAddInst(${id})">＋ 新增分期</button>` +
+    `<button class="bi-entry" onclick="openBillInst(${id})"${bill.limit ? '' : ' disabled'}>
+      <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V4a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v17l-3.5-2-3.5 2-3.5-2zM9 8h6M9 12h4"/></svg></span>
+      <span><b>当期账单分期</b><small>${esc(hint)}</small></span><span>›</span></button>`);
+}
+
+function billPlanActions(n, info) {
+  const args = `${n.cardId},${n.id}`;
+  const canEdit = !info.posted && !info.closed && billContext(getCard(n.cardId), n.id).sourceBill === n.sourceBill;
+  return (canEdit ? `<button class="primary-action" onclick="openBillInst(${args})">修改账单分期</button>` : '') +
+    (n.status === 'closed'
+      ? `<button class="secondary-action bi-neutral" onclick="reopenInstUI(${args})">恢复为进行中</button>`
+      : info.closed ? '' : `<button class="secondary-action bi-neutral" onclick="closeInstUI(${args})">标记已结清（停止入账）</button>`) +
+    `<button class="secondary-action" onclick="removeInst(${args})">删除该分期</button>`;
+}
+function parseBillMoney(raw) {
+  return /^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(raw) ? Number(raw) : NaN;
+}
+function openBillInst(id, instId = null) {
+  const c = getCard(id); if (!c) return;
+  const old = instId == null ? null : getInst(id, instId);
+  const context = billContext(c, instId);
+  if (context.error || !context.limit) return toast(context.error || '本期暂无待还金额');
+  if (instId != null && (!old || old.sourceBill !== context.sourceBill || instPosted(old) || old.status === 'closed')) {
+    return toast('账单或分期状态已变化，请重新查看');
+  }
+  const first = old ? billAllocation(old).first || [] : [];
+  let manual = first.length > 0, count = first.length || 1, expanded = false;
+  const values = first.map(String);
+  const start = old ? old.startDate : context.next;
+  const free = !old || !old.perFee;
+  setModal('当期账单分期', `
+    <div id="billForm">
+      <p class="bi-caption">${esc(c.bank || c.name)} · 尾号 ${esc(c.tail || '----')} · ${context.sourceBill} 账单</p>
+      <label class="bi-line" for="biTotal"><span>分期总额</span>本期还差 ¥${plainNum2(context.limit)}</label>
+      <div class="bi-total">¥<input id="biTotal" inputmode="decimal" value="${(old ? old.principal : context.limit).toFixed(2)}"></div>
+      <div class="bi-fields">
+        <label>总期数<input id="biTerms" class="modal-input" inputmode="numeric" value="${old ? esc(old.periods) : 6}"></label>
+        <label>首期入账日<input id="biStart" class="modal-input" type="date" value="${esc(start)}"></label>
+      </div>
+      <label class="bi-line bi-free"><b>免息分期</b><span id="biFeeHint"></span><input type="checkbox" role="switch" aria-label="免息分期" id="biFree"${free ? ' checked' : ''}></label>
+      <label class="bi-line bi-fee">每期手续费（元）<input id="biFee" class="modal-input" inputmode="decimal" placeholder="请输入金额" value="${free ? '' : esc(old.perFee)}"></label>
+      <div class="type-seg bi-modes" role="group" aria-label="分摊方式">
+        <button id="biCustom"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19h18M5 15V4m5 11V7m5 8v-5m5 5v-5"/></svg>前几期自定义</button>
+        <button id="biEqual"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19h18M5 15V7m5 8V7m5 8V7m5 8V7"/></svg>每期相同</button>
+      </div>
+      <div class="bi-line bi-control">
+        <b id="biLabel"></b>
+        <div class="bi-counter"><button aria-label="减少手填期数" id="biMinus">−</button><b id="biCount"></b><button aria-label="增加手填期数" id="biPlus">＋</button></div>
+        <span id="biRest"></span>
+      </div>
+      <div id="biRows"></div>
+      <button id="biMore" class="plan-more"></button>
+      <div id="biResult" class="settle-line" aria-live="polite"></div>
+      <p id="biSummary"></p>
+      <button class="primary-action" id="biSave">${old ? '保存修改' : '保存分期'}</button>
+    </div>`);
+  const root = document.getElementById('billForm');
+  const get = selector => root.querySelector(selector);
+  const rows = get('#biRows'), save = get('#biSave');
+  const terms = () => /^\d+$/.test(val('biTerms')) ? Number(val('biTerms')) : 0;
+  function read() {
+    return { sourceBill: context.sourceBill, principal: parseBillMoney(val('biTotal')),
+      periods: terms(), startDate: val('biStart'), perFee: get('#biFree').checked ? 0 : parseBillMoney(val('biFee')),
+      firstAmounts: manual ? Array.from({ length:count }, (_, i) => parseBillMoney(values[i] || '')) : [] };
+  }
+  function preview() {
+    const input = read(), n = billInstDraft(context, input);
+    const split = billAllocation(n);
+    const error = split.error || (input.principal > context.limit ? '分期总额不能超过本期还差 ' + yuan(context.limit) : '');
+    const free = get('#biFree').checked;
+    get('.bi-fee').hidden = free;
+    get('#biFeeHint').textContent = free ? '手续费 ¥0.00' : '下方按本金分摊';
+    const validDate = validBillDate(n.startDate);
+    const max = error ? 0 : Math.max(split.per, split.last, ...split.first);
+    Array.from(rows.children).forEach((row, i) => {
+      const p = error ? 0 : split.principalAt(i + 1);
+      row.querySelector('time').textContent = validDate ? instPeriodDate(n, i + 1).slice(5) : '—';
+      row.querySelector('i').style.width = (max ? p / max * 100 : 0) + '%';
+      const output = row.querySelector('output');
+      if (output) output.textContent = error ? '—' : yuan(p);
+    });
+    const result = get('#biResult'), summary = get('#biSummary');
+    result.classList.toggle('bi-error', !!error);
+    save.disabled = !!error || billSaving;
+    if (error) {
+      result.textContent = error; summary.textContent = ''; return;
+    }
+    result.innerHTML = `<span>${manual ? '剩余' : '总额'} ${yuan(split.balance)} ÷ ${split.rest} 期</span>
+      <strong>${split.rest === 1 ? '末期' : '每期'} ¥${plainNum2(split.per)}</strong>`;
+    const tips = [];
+    if (split.per !== split.last) tips.push('末期本金含尾差 ' + yuan(split.last));
+    if (!free) tips.push('手续费合计 ' + yuan(money2(n.perFee * n.periods)) + '，共还 ' + yuan(money2(n.principal + n.perFee * n.periods)));
+    if (n.principal < context.limit) tips.push('分期后本期还差 ' + yuan(money2(context.limit - n.principal)));
+    if (n.startDate <= todayStr()) tips.push('保存后立即补记已到期的分期');
+    summary.textContent = tips.join(' · ');
+  }
+  // 只在改变期数或模式时重建输入框。输入金额时原位刷新，保留手机键盘和光标。
+  function draw() {
+    const total = terms(), valid = total >= 2 && total <= 1200;
+    if (valid) count = Math.min(count, total - 1);
+    get('#biLabel').textContent = manual ? '手填期数' : '逐期预览';
+    get('.bi-counter').hidden = !manual;
+    get('#biMinus').disabled = count <= 1;
+    get('#biPlus').disabled = !valid || count >= total - 1;
+    get('#biCount').textContent = count + ' 期';
+    get('#biRest').textContent = !valid ? '' : manual ? '后 ' + (total - count) + ' 期均分' : '共 ' + total + ' 期 · 按总额均分';
+    for (const button of root.querySelectorAll('.bi-modes button')) {
+      const on = (button.id === 'biCustom') === manual;
+      button.classList.toggle('on', on);
+      button.setAttribute('aria-pressed', String(on));
+    }
+    const visible = valid ? (expanded ? total : Math.min(total, Math.max(6, manual ? count + 1 : 0))) : 0;
+    get('#biMore').hidden = visible === total || !valid;
+    get('#biMore').textContent = '展开剩余 ' + (total - visible) + ' 期 ▾';
+    rows.innerHTML = Array.from({ length:visible }, (_, i) => {
+      const edit = manual && i < count;
+      return `<div class="bi-row${edit ? ' bi-manual' : ''}">
+        <span>第 ${i + 1} 期</span><time></time><span class="bi-track"><i></i></span>
+        ${edit ? `<label>¥<input inputmode="decimal" data-index="${i}" aria-label="第 ${i + 1} 期本金" placeholder="手填" value="${esc(values[i])}"></label>` : '<output></output>'}
+      </div>`;
+    }).join('');
+    preview();
+  }
+  get('#biCustom').onclick = () => { manual = true; draw(); };
+  get('#biEqual').onclick = () => { manual = false; draw(); };
+  get('#biMinus').onclick = () => { count--; draw(); };
+  get('#biPlus').onclick = () => { count++; draw(); };
+  get('#biMore').onclick = () => { expanded = true; draw(); };
+  root.oninput = e => {
+    if (e.target.id === 'biTerms') { expanded = false; draw(); return; }
+    if (e.target.dataset.index != null) values[Number(e.target.dataset.index)] = e.target.value.trim();
+    preview();
+  };
+  save.onclick = async () => {
+    if (save.disabled || billSaving) return;
+    save.disabled = true;
+    try {
+      const posted = await saveBillInst(id, instId, read());
+      renderAll();
+      if (root.isConnected) openInsts(id);
+      toast(posted ? `已保存，自动入账 ${posted} 期` : '已保存账单分期');
+    } catch (e) { preview(); toast(e.message); }
+  };
+  draw();
+  root.closest('.modal').scrollTop = 0;
 }
 
 /* 逐期计划表:每期日期/本金/利息/共还,对着银行的还款计划表逐行核对。
@@ -1466,7 +1756,9 @@ function openInstPlan(cardId, instId, all) {
   }
   const more = show < i.periods
     ? `<button class="plan-more" onclick="openInstPlan(${cardId},${instId},1)">展开剩余 ${i.periods - show} 期 ▾</button>` : '';
-  const head = i.declining
+  const head = i.split
+    ? `${n.sourceBill} 账单 · ${i.split.first.length ? '前 ' + i.split.first.length + ' 期手填，后 ' + i.split.rest + ' 期均分' : '每期均分'} · ${i.perFee ? '每期手续费 ' + yuan(i.perFee) : '免息'}。本金已占额度，入账时只扣手续费。`
+    : i.declining
     ? `每期本金 ${yuan(i.perP)}，利息按期初剩余本金 × 月利率 ${(annualPct(i.monthRate) / 12).toFixed(3)}% 算，共还 ${yuan(i.firstPay)}<span class="dec-arrow">→</span>${yuan(i.lastPay)}`
     : `每期本金 ${yuan(i.perP)} ＋ 利息 ${yuan(i.perFee)}，每期共还 ${yuan(i.perPay)}`;
   setModal('逐期计划',
@@ -1477,8 +1769,8 @@ function openInstPlan(cardId, instId, all) {
     rows + more +
     `<div class="plan-foot"><span>合计 本金 ${yuan(i.principal)} ＋ 利息 ${yuan(i.feeTotal)}</span><b>${yuan(i.payTotal)}</b></div>` +
     `</div>` +
-    `<p class="muted" style="margin:9px 0 0;font-size:11px">灰行已入账（额度已扣过），蓝行是下一期，白行还没到。已入账 ${i.posted} / ${i.periods} 期，剩余待入账 本金 ${yuan(i.leftP)} ＋ 利息 ${yuan(i.pendingFee)}。末期本金兜掉了除不尽的尾差，累计恰好等于总本金。</p>` +
-    `<button class="secondary-action" style="border-color:#cfe0ff;background:#f4f8ff;color:var(--blue)" onclick="openEditInst(${cardId},${instId})">返回这笔分期</button>` +
+    `<p class="muted" style="margin:9px 0 0;font-size:11px">灰行已入账，蓝行是下一期，白行还没到。已入账 ${i.posted} / ${i.periods} 期，剩余待入账 本金 ${yuan(i.leftP)} ＋ 利息 ${yuan(i.pendingFee)}。末期本金兜掉了除不尽的尾差，累计恰好等于总本金。</p>` +
+    (i.split ? billPlanActions(n, i) : `<button class="secondary-action" style="border-color:#cfe0ff;background:#f4f8ff;color:var(--blue)" onclick="openEditInst(${cardId},${instId})">返回这笔分期</button>`) +
     `<button class="secondary-action" onclick="openInsts(${cardId})">返回分期列表</button>`);
 }
 
@@ -1581,6 +1873,10 @@ function openAddInst(id) {
 function openEditInst(id, instId) {
   const n = getInst(id, instId); if (!n) return;
   const i = instInfo(n);
+  if (n.sourceBill != null) {
+    if (i.error) return setModal('账单分期异常', `<p class="muted">${esc(i.error)}</p>` + billPlanActions(n, i));
+    return openInstPlan(id, instId, false);
+  }
   setModal('编辑分期', instForm(n) +
     `<p class="muted" style="margin:12px 0 0;font-size:11px">已入账 ${i.posted} / ${i.periods} 期。改剩余期数会重设已入账基线，已生成的入账流水不会被删。</p>` +
     `<button class="primary-action" onclick="saveInstForm(${id},${instId})">保存修改</button>` +
@@ -1609,12 +1905,17 @@ async function saveInstForm(id, instId) {
 }
 async function removeInst(id, instId) {
   const legacy = all('SELECT * FROM transactions WHERE cardId=? AND instId=?', [id, instId]).some(needsBalanceCheck);
-  const message = '删除该分期?已自动生成的入账流水会一并撤销。' + (legacy ? '其中旧版流水缺少实际额度变动，将保留其额度影响；删除后请按银行余额核对并修改额度。' : '额度按实际变动恢复。');
+  const bill = getInst(id, instId)?.sourceBill;
+  const message = '删除该分期?已自动生成的入账流水会一并撤销。' + (bill ? `原账单（${bill}）将恢复这笔本金，请留意历史待还和逾期。` : '') + (legacy ? '其中旧版流水缺少实际额度变动，将保留其额度影响；删除后请按银行余额核对并修改额度。' : '额度按实际变动恢复。');
   if (!window.confirm(message)) return;
   await deleteInst(id, instId); renderAll(); openInsts(id); toast(legacy ? '已删除，请核对可用额度' : '已删除');
 }
 async function closeInstUI(id, instId) { await closeInst(id, instId); renderAll(); openInsts(id); toast('已标记结清'); }
-async function reopenInstUI(id, instId) { await reopenInst(id, instId); renderAll(); openInsts(id); toast('已恢复'); }
+async function reopenInstUI(id, instId) {
+  await reopenInst(id, instId);
+  const posted = getInst(id, instId)?.sourceBill ? await catchUpInstallments({ cardId:id, instId }) : 0;
+  renderAll(); openInsts(id); toast(posted ? `已恢复，自动补记 ${posted} 期` : '已恢复');
+}
 
 /* ---------- 流水查询 ---------- */
 function openQuery() {
@@ -1635,7 +1936,7 @@ function runQuery() {
     if (t && x.date > t) return false;
     return true;
   });
-  rows.forEach(x => { if (x.type === 'repayment') pay += Number(x.amount); else out += Number(x.amount); });
+  rows.forEach(x => { if (x.type === 'repayment') pay += Number(x.amount); else out += x.sourceBill ? txLimitAmount(x) : Number(x.amount); });
   document.getElementById('qOut').textContent = yuan(out);
   document.getElementById('qPay').textContent = yuan(pay);
   document.getElementById('qCount').textContent = rows.length + ' 笔';
@@ -1962,7 +2263,7 @@ function summarizeDb(source) {
     const txs = allFrom(source, 'SELECT id,cardId,date,time,amount,note,type,feeRate,limitAmount,instId,instPeriod,availableDelta FROM transactions ORDER BY id');
     const afs = allFrom(source, 'SELECT cardId,id,name,chargeDate,requirement,status,note FROM annual_fees ORDER BY cardId,id');
     let insts = [];
-    try { insts = allFrom(source, 'SELECT cardId,id,name,principal,periods,postedBase,perPrincipal,perFee,startDate,occupyLimit,status,note,feeMode,monthRate FROM installments ORDER BY cardId,id'); }
+    try { insts = allFrom(source, 'SELECT cardId,id,name,principal,periods,postedBase,perPrincipal,perFee,startDate,occupyLimit,status,note,feeMode,monthRate,sourceBill,transferDate,anchorDay,firstAmounts FROM installments ORDER BY cardId,id'); }
     catch (e) { insts = []; }   // 老备份没有这张表
     let plates = [];
     try { plates = allFrom(source, 'SELECT id,name,owner,lastWay,lastUsedAt FROM plates ORDER BY id'); }
@@ -2015,7 +2316,7 @@ function computeDiffs(L, C) {
   const cardFields = [['user', '户名'], ['bank', '银行'], ['name', '卡名'], ['tail', '尾号'], ['total', '总额度', CNY], ['fixed', '固定额度', CNY], ['temporary', '临时额度', CNY], ['available', '可用额度', CNY], ['billDay', '账单日'], ['repayDay', '还款日']];
   const txFields = [['date', '日期'], ['time', '时间'], ['type', '类型', TXTYPE], ['amount', '金额', CNY], ['note', '备注'], ['feeRate', '手续费率'], ['limitAmount', '影响额度金额', CNY], ['availableDelta', '实际额度变动', CNY], ['instPeriod', '分期期号']];
   const afFields = [['name', '名称'], ['chargeDate', '收取日'], ['requirement', '要求'], ['status', '状态'], ['note', '备注']];
-  const instFields = [['name', '名称'], ['principal', '总本金', CNY], ['periods', '总期数'], ['postedBase', '已入账基线'], ['perPrincipal', '每期本金', CNY], ['perFee', '每期手续费', CNY], ['feeMode', '计息方式', v => v === 'declining' ? '等额本金' : '等本等息'], ['monthRate', '年化利率', v => (Number(v || 0) * 1200).toFixed(2) + '%'], ['startDate', '下次入账日'], ['occupyLimit', '占用额度', v => Number(v) ? '是' : '否'], ['status', '状态'], ['note', '备注']];
+  const instFields = [['name', '名称'], ['principal', '总本金', CNY], ['periods', '总期数'], ['postedBase', '已入账基线'], ['perPrincipal', '每期本金', CNY], ['perFee', '每期手续费', CNY], ['feeMode', '计息方式', v => v === 'declining' ? '等额本金' : '等本等息'], ['monthRate', '年化利率', v => (Number(v || 0) * 1200).toFixed(2) + '%'], ['startDate', '下次入账日'], ['sourceBill', '原账单日'], ['transferDate', '转分期日期'], ['anchorDay', '入账日'], ['firstAmounts', '前几期本金'], ['occupyLimit', '占用额度', v => Number(v) ? '是' : '否'], ['status', '状态'], ['note', '备注']];
   const plateFields = [['name', '名称'], ['owner', '归属者'], ['lastWay', '上次方式', wayLabel], ['lastUsedAt', '上次时间']];
   return [].concat(
     diffRecords(L.raw.cards, C.raw.cards, r => r.id, c => `#${c.id} ${c.bank || ''}${c.name ? ' ' + c.name : ''}`.trim(), cardFields, '卡片'),
@@ -2279,7 +2580,37 @@ async function doImport() {
   } catch (e) { toast('导入失败:' + e.message); }
 }
 
+// iPhone 可能挂起网页。前台跨日或回到页面时再检查一次，不依赖后台定时器。
+let checkedDay = '', dayTimer, checkingDay = false;
+function scheduleBillCheck(delay) {
+  clearTimeout(dayTimer);
+  const now = new Date();
+  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  dayTimer = setTimeout(checkBillDay, delay ?? (midnight - now + 1000));
+}
+async function checkBillDay() {
+  if (!db || !checkedDay || checkingDay || document.hidden) return;
+  const today = todayStr();
+  if (today === checkedDay) return scheduleBillCheck();
+  if (databaseReplacing || pendingPersistence || syncRunning || pendingCloudBytes || billSaving) {
+    return scheduleBillCheck(30000);
+  }
+  checkingDay = true;
+  try {
+    lastCatchUp = await catchUpInstallments();
+    checkedDay = today;
+    renderAll();
+    if (lastCatchUp && unlocked) toast(`已自动入账 ${lastCatchUp} 期分期`);
+  } catch (e) { toast('跨日检查失败，请刷新重试：' + e.message); }
+  finally {
+    checkingDay = false;
+    scheduleBillCheck(checkedDay === today ? undefined : 60000);
+  }
+}
+
 /* ---------- 启动 ---------- */
+document.addEventListener('visibilitychange', checkBillDay);
+window.addEventListener('pageshow', checkBillDay);
 document.getElementById('mb').addEventListener('click', e => { if (e.target.id === 'mb') closeM(); });
 document.getElementById('authInput').addEventListener('keydown', e => { if (e.key === 'Enter') tryLogin(); });
 
@@ -2287,7 +2618,9 @@ async function boot() {
   try {
     await ensureDefaultPass();
     await openDatabase();
-    lastCatchUp = await catchUpInstallments();   // 网页无后台进程,打开时把已过入账日的期数补齐
+    checkedDay = todayStr();
+    lastCatchUp = await catchUpInstallments();
+    scheduleBillCheck();
     renderAll();
     updateSyncLabel();
     // 拉取放到登录成功后(showApp),确保"输入密码后才自动拉取 GitHub 数据"

@@ -85,3 +85,58 @@
 .inst-line .it-1{font-size:11px;font-weight:700;color:#4a5566;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .inst-line .it-2{font-size:10px;color:#6a7686;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .inst-line .is{flex:0 0 auto;font-size:11px;font-weight:800;color:var(--blue);white-space:nowrap}
+
+/* 当期账单分期 */
+.bi-entry{display:flex;align-items:center;gap:10px;width:100%;margin-top:10px;padding:12px;background:var(--blue-soft);border:1px solid #c6d9fd;border-radius:13px;color:#245fc9;font-family:inherit;text-align:left;cursor:pointer}
+.bi-entry span:first-child{width:34px;height:34px;display:grid;place-items:center;background:#fff;border-radius:10px}
+.bi-entry svg,.bi-modes svg{width:21px;height:21px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.bi-entry b{font-size:14px}
+.bi-entry small{display:block;font-size:11px;margin-top:4px;color:#4e6b9e}
+.bi-entry span:last-child{font-size:20px;margin-left:auto}
+.bi-entry:disabled{filter:grayscale(.9);cursor:default}
+.bi-neutral{background:var(--blue-soft);color:#245fc9;border-color:#c6d9fd}
+#billForm{color:#606f85;font-size:12px;font-variant-numeric:tabular-nums}
+#billForm [hidden]{display:none}
+#billForm button,#billForm input{font-family:inherit;font-variant-numeric:inherit;min-width:0}
+#billForm b{color:var(--ink);font-size:13px}
+.bi-caption{line-height:18px;margin:-10px 0 12px}
+.bi-line{display:flex;gap:6px;align-items:center;justify-content:space-between}
+.bi-total{display:flex;align-items:baseline;gap:7px;padding:4px 1px 8px;border-bottom:1px solid var(--line);font-size:19px;font-weight:700;color:var(--ink)}
+.bi-total input{border:0;width:100%;padding:0;font-size:27px;font-weight:700;letter-spacing:-.02em;color:inherit}
+.bi-fields{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:10px;margin-top:12px}
+.bi-fields .modal-input{height:40px;display:block;width:100%;max-width:100%;min-width:0;border-color:#dce3ed}
+.bi-free{min-height:49px;cursor:pointer}
+.bi-free span{margin-left:auto}
+#biFree{appearance:none;-webkit-appearance:none;display:block;width:42px;height:25px;border-radius:20px;margin:0;padding:3px;background:#ccd3de;cursor:pointer;border:0}
+#biFree:checked{background:var(--blue)}
+#biFree:before{content:"";width:19px;height:19px;display:block;border-radius:100%;background:#fff;box-shadow:0 1px 4px #1a427744}
+#biFree:checked:before{transform:translateX(17px)}
+.bi-fee .modal-input{width:50%;margin:0 0 10px;text-align:right}
+.bi-modes{margin:0}
+.bi-modes button{display:flex;align-items:center;justify-content:center;gap:6px;font-size:13px;min-height:42px;padding:6px 2px;color:#606f85}
+.bi-modes button.on{color:#245fc9}
+.bi-modes svg{width:17px;height:17px;stroke-width:2.4}
+.bi-control{min-height:50px}
+.bi-counter{display:flex;align-items:center;gap:2px;background:#f2f5fa;border-radius:9px;padding:2px}
+.bi-counter button{display:grid;place-items:center;border:0;background:#fff;color:#245fc9;font-size:17px;border-radius:7px;width:34px;height:30px;cursor:pointer}
+.bi-counter b{min-width:43px;text-align:center}
+#billForm button:disabled{opacity:.45;cursor:default}
+#biRows{border-top:1px solid var(--line)}
+.bi-row{display:grid;grid-template-columns:auto 43px minmax(12px,1fr) minmax(110px,36%);gap:8px;align-items:center;min-height:40px;border-bottom:1px solid #edf1f6}
+.bi-row>span:first-child{min-width:46px;color:var(--ink);white-space:nowrap}
+.bi-track{background:#eff3fa;height:5px;border-radius:5px}
+.bi-track i{display:block;height:100%;border-radius:inherit;background:#8db2f8}
+.bi-row output{text-align:right;padding-right:9px;color:#3c4e66;font-size:14px;font-weight:600;overflow-wrap:anywhere}
+.bi-manual i{background:var(--blue)}
+.bi-manual label{display:flex;align-items:center;gap:4px;color:var(--blue);border:1px solid #b1cdf9;border-radius:7px;padding:4px 8px}
+.bi-manual input{width:100%;text-align:right;font-size:16px;font-weight:600;color:var(--ink);border:0;padding:0;background:none}
+#biResult{gap:4px;flex-wrap:wrap}
+#biResult strong{color:#245fc9;font-size:16px}
+#biResult.bi-error{background:var(--red-soft);color:#ab3642}
+#biSummary:not(:empty){margin-top:6px;line-height:1.6}
+@media(max-width:359px){
+  .bi-counter button{width:29px}
+  .bi-modes button{gap:3px;font-size:12px}
+  .bi-fields{grid-template-columns:1fr 1.6fr}
+  .bi-row{gap:4px}
+}

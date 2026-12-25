@@ -462,3 +462,199 @@ test('恢复下载期间新增的本机流水不会被覆盖', async t => {
   resume(); await pull;
   assert.equal(ctx.getCard(1).bank, '测试'); assert.equal(ctx.allTx().length, 1);
 });
+
+// 当期账单分期。默认 9/22 已出账，10/15 办理，首期 10/22。
+const billInput = (overrides = {}) => ({
+  sourceBill: '2026-09-22', startDate: '2026-10-22', principal: 6000,
+  periods: 6, firstAmounts: [1500, 1300], perFee: 0, ...overrides
+});
+async function billApp(t) {
+  const fixture = app(t);
+  fixture.ctx.run('UPDATE cards SET available=18000 WHERE id=1');
+  await add(fixture.ctx, 'spend', '2026-09-15', 6000);
+  return fixture;
+}
+test('账单分期：只移走本期本金，不虚记还款，手填两期后均分，逐期入账不二次占用额度', async t => {
+  const { ctx, elements } = await billApp(t);
+  const card = ctx.getCard(1);
+  assert.equal(ctx.billContext(card).limit, 6000);
+  assert.equal(ctx.billContext(card).next, '2026-10-22');
+  assert.equal(await ctx.saveBillInst(1, null, billInput()), 0);
+  const current = ctx.cycleDue(card, ctx.parseDate('2026-09-22'), '2026-10-15');
+  assert.equal(current.due, 6000); assert.equal(current.transferred, 6000);
+  assert.equal(current.paid, 0); assert.equal(current.need, 0);
+  assert.equal(ctx.overdueInfo(card), null);
+  assert.equal(ctx.repaymentCapacity(card, '2026-10-14').remain, 6000);
+  assert.equal(ctx.repaymentCapacity(card, '2026-10-15').remain, 0);
+  assert.equal(ctx.allTx().length, 1);
+  assert.match(ctx.cardCycleRowsHTML(card), /本期已转分期/);
+  const n = ctx.getInst(1, 1);
+  assert.deepEqual(Array.from(ctx.instInfo(n).plan, x => x.pay), [1500,1300,800,800,800,800]);
+  assert.equal(ctx.instInfo(n).rate, 0);
+  ctx.todayStr = () => '2026-10-21';
+  assert.equal(await ctx.catchUpInstallments(), 0);
+  ctx.todayStr = () => '2026-10-22';
+  assert.equal(await ctx.catchUpInstallments(), 1);
+  assert.equal(ctx.cardNeed(card), 1500);
+  assert.equal(ctx.instInfo(n).leftP, 4500);
+  assert.equal(ctx.instInfo(n).perPay, 1300);
+  assert.equal(ctx.cardInstSummary(1).occupyP, 4500);
+  assert.equal(ctx.getCard(1).available, card.available);
+  await add(ctx, 'repayment', '2026-10-23', 1500);
+  ctx.todayStr = () => '2026-12-22';
+  assert.equal(await ctx.catchUpInstallments(), 2);
+  assert.equal(await ctx.catchUpInstallments(), 0);
+  assert.equal(ctx.getCard(1).available, card.available + 1500);
+  assert.equal(ctx.cardInstSummary(1).pendingP, 2400);
+  assert.equal(ctx.repaymentCapacity(card).remain, 2100);
+  ctx.todayStr = () => '2027-04-10';
+  assert.equal(await ctx.catchUpInstallments(), 3);
+  assert.equal(ctx.instInfo(n).closed, true); assert.equal(ctx.instInfo(n).leftP, 0);
+  const posted = ctx.allTx().filter(x => x.instId);
+  assert.ok(posted.every(x => x.limitAmount === 0 && x.availableDelta === 0 && x.feeRate === 0));
+  assert.deepEqual(Array.from(posted, x => x.date), ['2027-03-22','2027-02-22','2027-01-22','2026-12-22','2026-11-22','2026-10-22']);
+  for (const id of ['qOut', 'qPay', 'qCount', 'qList']) elements[id] = {};
+  ctx.runQuery();
+  assert.equal(elements.qOut.textContent, '¥6,000');
+  assert.equal(elements.qPay.textContent, '¥1,500');
+});
+test('账单分期：转出前已还部分、旧账及未出账消费相互独立，编辑和删除重算还差', async t => {
+  const { ctx } = await billApp(t);
+  await add(ctx, 'spend', '2026-08-10', 500);
+  await add(ctx, 'repayment', '2026-09-28', 1500);
+  await add(ctx, 'spend', '2026-10-01', 8000);
+  const card = ctx.getCard(1);
+  assert.equal(ctx.billContext(card).limit, 5000);
+  await assert.rejects(ctx.saveBillInst(1, null, billInput()), /超过/);
+  await ctx.saveBillInst(1, null, billInput({ principal: 4000, firstAmounts: [1000] }));
+  assert.equal(ctx.repaymentCapacity(card).remain, 1000);
+  assert.equal(ctx.cardNeed(card), 1000);
+  assert.deepEqual(Array.from(ctx.instInfo(ctx.getInst(1, 1)).plan, x => x.p), [1000,600,600,600,600,600]);
+  await ctx.saveBillInst(1, 1, billInput({ principal: 3000, firstAmounts: [] }));
+  assert.equal(ctx.cardNeed(card), 2000);
+  await ctx.saveBillInst(1, null, billInput({ principal: 2000, firstAmounts: [] }));
+  assert.equal(ctx.cardNeed(card), 0);
+  await ctx.deleteInst(1, 1);
+  assert.equal(ctx.cardNeed(card), 3000);
+  await ctx.deleteInst(1, 2);
+  assert.equal(ctx.cardNeed(card), 5000);
+  ctx.todayStr = () => '2026-10-22';
+  await assert.rejects(ctx.saveBillInst(1, null, billInput()), /周期/);
+});
+test('账单分期：等额、尾差、非免息及提前指定首期，入账只扣手续费，删除恢复', async t => {
+  const { ctx } = await billApp(t);
+  const before = ctx.getCard(1).available;
+  const posted = await ctx.saveBillInst(1, null, billInput({
+    principal: 1000, periods: 3, firstAmounts: [], perFee: 3.25, startDate: '2026-10-12'
+  }));
+  assert.equal(posted, 1);
+  const info = ctx.instInfo(ctx.getInst(1, 1));
+  assert.deepEqual(Array.from(info.plan, x => x.p), [333.33,333.33,333.34]);
+  assert.equal(info.payTotal, 1009.75);
+  assert.equal(ctx.getCard(1).available, before-3.25);
+  assert.equal(ctx.instInfo(ctx.getInst(1,1)).leftP, 666.67);
+  await assert.rejects(ctx.saveBillInst(1, 1, billInput()), /已有入账/);
+  await ctx.closeInst(1, 1);
+  ctx.todayStr = () => '2026-12-12';
+  assert.equal(await ctx.catchUpInstallments(), 0);
+  assert.equal(ctx.cycleDue(ctx.getCard(1), ctx.parseDate('2026-09-22'), ctx.todayStr()).need, 5000);
+  await ctx.reopenInst(1, 1);
+  assert.equal(await ctx.catchUpInstallments(), 2);
+  assert.equal(ctx.getCard(1).available, before-9.75);
+  assert.equal(ctx.allTx().find(x => x.instPeriod === 3).amount, 336.59);
+  await ctx.deleteInst(1, 1);
+  assert.equal(ctx.getCard(1).available, before);
+  assert.equal(ctx.allTx().length, 1);
+  assert.equal(ctx.repaymentCapacity(ctx.getCard(1)).remain, 6000);
+});
+test('账单分期：31号卡跨闰年二月，回到前台只补记一次，备份恢复保留计划和原账单', async t => {
+  const { ctx } = app(t);
+  ctx.run("UPDATE cards SET billDay='每月31号', available=15000");
+  ctx.todayStr = () => '2028-02-03';
+  await add(ctx, 'spend', '2028-01-24', 6000);
+  const input = billInput({ sourceBill:'2028-01-31', startDate:'2028-02-29' });
+  assert.equal(ctx.billContext(ctx.getCard(1)).next, input.startDate);
+  await ctx.saveBillInst(1, null, input);
+  const backup = bytes(ctx);
+  assert.deepEqual(Array.from(ctx.instInfo(ctx.getInst(1, 1)).plan, x => x.date),
+    ['2028-02-29','2028-03-31','2028-04-30','2028-05-31','2028-06-30','2028-07-31']);
+  state(ctx, "checkedDay='2028-02-28'");
+  ctx.todayStr = () => '2028-02-29';
+  await Promise.all([ctx.checkBillDay(), ctx.checkBillDay()]);
+  assert.equal(ctx.allTx().length, 2);
+  assert.equal(ctx.cardNeed(ctx.getCard(1)), 1500);
+  ctx.todayStr = () => '2028-03-31';
+  await ctx.replaceDatabase(backup);
+  assert.equal(ctx.allTx().length, 3);
+  assert.equal(ctx.instInfo(ctx.getInst(1, 1)).leftP, 3200);
+  assert.equal(ctx.repaymentCapacity(ctx.getCard(1)).remain, 2800);
+  const original = ctx.summarizeDb(state(ctx, 'db'));
+  ctx.run("UPDATE installments SET firstAmounts='[1300,1500]'");
+  const updated = ctx.summarizeDb(state(ctx, 'db'));
+  assert.notEqual(original.canon, updated.canon);
+  assert.equal(ctx.computeDiffs(original, updated)[0].lines[0].name, '前几期本金');
+});
+test('账单分期：拒绝非法金额、无剩余可分及重复提交，写入失败可重试', async t => {
+  const { ctx } = await billApp(t);
+  for (const bad of [
+    {principal:0}, {principal:0.01,firstAmounts:[]}, {principal:10.123}, {periods:1}, {periods:2.5},
+    {periods:1201}, {periods:2}, {firstAmounts:[null]}, {firstAmounts:[100,-2]}, {firstAmounts:[0]},
+    {firstAmounts:[123.456]}, {firstAmounts:[6000]}, {firstAmounts:[5000,1200]}, {firstAmounts:[5999.99]},
+    {startDate:'2026-09-22'}, {startDate:'2026-11-31'}, {startDate:''}, {perFee:-1}, {perFee:NaN}
+  ]) await assert.rejects(ctx.saveBillInst(1, null, billInput(bad)));
+  assert.equal(ctx.allInsts().length, 0);
+  const persist = ctx.persistNow;
+  ctx.persistNow = async () => {throw new Error('模拟保存失败')};
+  const before = ctx.getCard(1).available;
+  await assert.rejects(ctx.saveBillInst(1, null, billInput({ perFee:15, startDate:'2026-10-10' })), /保存失败/);
+  assert.equal(ctx.getCard(1).available, before);
+  assert.equal(ctx.allTx().length, 1);
+  assert.equal(ctx.billContext(ctx.getCard(1)).limit, 6000);
+  ctx.persistNow = persist;
+  const saved = await Promise.allSettled([ctx.saveBillInst(1, null, billInput()), ctx.saveBillInst(1, null, billInput())]);
+  assert.deepEqual(saved.map(x => x.status), ['fulfilled','rejected']);
+  assert.equal(ctx.allInsts().length, 1);
+  ctx.run("UPDATE installments SET firstAmounts='bad'");
+  ctx.todayStr = () => '2026-10-22';
+  assert.equal(await ctx.catchUpInstallments(), 0);
+  assert.equal(ctx.repaymentCapacity(ctx.getCard(1)).remain, 6000);
+});
+
+test('账单分期：旧分期迁移后计划不变，新旧分期可同时入账并独立还原', async t => {
+  const { ctx } = await billApp(t);
+  await ctx.saveInst(1, null, { name:'原分期', principal:600, periods:3, perFee:4, startDate:'2026-10-22' });
+  const legacy = new SQL.Database(bytes(ctx));
+  for (const name of ['sourceBill', 'transferDate', 'anchorDay', 'firstAmounts']) {
+    legacy.run('ALTER TABLE installments DROP COLUMN ' + name);
+  }
+  await ctx.replaceDatabase(legacy.export());
+  legacy.close();
+  const old = ctx.getInst(1, 1);
+  assert.equal(old.sourceBill, null);
+  assert.equal(ctx.instInfo(old).perPay, 204);
+  await ctx.saveBillInst(1, null, billInput({ firstAmounts:[] }));
+  ctx.todayStr = () => '2026-10-22';
+  assert.equal(await ctx.catchUpInstallments(), 2);
+  assert.equal(ctx.cardNeed(ctx.getCard(1)), 1204);
+  assert.equal(ctx.getCard(1).available, 12000 - 204);
+  await ctx.deleteInst(1, 2);
+  assert.equal(ctx.getInst(1, 1).name, '原分期');
+  assert.equal(ctx.repaymentCapacity(ctx.getCard(1)).remain, 6204);
+  assert.equal(ctx.getCard(1).available, 12000 - 204);
+});
+test('账单分期：不能转走其他账期欠款，也不影响其他卡片', async t => {
+  const { ctx } = await billApp(t);
+  await add(ctx, 'spend', '2026-08-03', 500);
+  await add(ctx, 'spend', '2026-10-14', 3000);
+  await ctx.addCard({ bank:'另一张卡', fixed:10000, billDay:'每月22号', repayDay:'固定：2026-10-11' });
+  await ctx.addTransaction(2, { date:'2026-09-01', type:'spend', amount:200 });
+  await ctx.saveBillInst(1, null, billInput());
+  assert.equal(ctx.repaymentCapacity(ctx.getCard(1)).remain, 500);
+  assert.equal(ctx.overdueInfo(ctx.getCard(1)).remain, 500);
+  assert.equal(ctx.billContext(ctx.getCard(1)).limit, 0);
+  assert.equal(ctx.billContext(ctx.getCard(2)).limit, 200);
+  ctx.todayStr = () => '2026-10-22';
+  await ctx.catchUpInstallments();
+  assert.equal(ctx.repaymentCapacity(ctx.getCard(1)).remain, 500 + 3000 + 1500);
+  assert.equal(ctx.repaymentCapacity(ctx.getCard(2)).remain, 200);
+});
