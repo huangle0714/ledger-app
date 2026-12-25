@@ -130,11 +130,32 @@
 .bi-manual i{background:var(--blue)}
 .bi-manual label{display:flex;align-items:center;gap:4px;color:var(--blue);border:1px solid #b1cdf9;border-radius:7px;padding:4px 8px}
 .bi-manual input{width:100%;text-align:right;font-size:16px;font-weight:600;color:var(--ink);border:0;padding:0;background:none}
+/* 有差额时，用同一行对照银行与账本金额。切换布局不重建手填输入框。 */
+.bi-totals{display:flex;justify-content:space-between;gap:6px;margin-top:9px;padding:9px 10px;background:var(--blue-soft);border-radius:10px;font-size:11px;color:#526887;font-variant-numeric:tabular-nums}
+.bi-totals span{min-width:0;overflow-wrap:anywhere}
+.bi-totals span:last-child{text-align:right}
+.bi-totals b{display:block;margin-top:3px;color:var(--ink);font-size:13px}
+.bi-note{margin-top:6px;font-size:11px;color:#526887}
+.bi-head,.bi-book,.bi-gap{display:none}
+.bi-with-gap .bi-head,.bi-with-gap .bi-row{display:grid;grid-template-columns:auto minmax(88px,1.35fr) minmax(0,1fr) minmax(0,.9fr);gap:0 6px;text-align:right}
+.bi-with-gap .bi-head{padding:4px 0 7px;font-size:11px}
+.bi-with-gap .bi-head span:first-child,.bi-with-gap .bi-row>span:first-child,.bi-with-gap time{text-align:left;width:56px}
+.bi-with-gap .bi-row{grid-template-rows:1fr 1fr;min-height:43px}
+.bi-with-gap .bi-row>span:first-child{align-self:end}
+.bi-with-gap time{grid-area:2/1;align-self:start;font-size:10px}
+.bi-with-gap .bi-track,.bi-with-gap .bi-manual label>span{display:none}
+.bi-with-gap .bi-row output,.bi-with-gap .bi-row label{grid-area:1/2/3/3;padding-right:5px;font-size:13px}
+.bi-with-gap .bi-row label{padding-left:4px}
+.bi-with-gap .bi-book,.bi-with-gap .bi-gap{display:block;grid-row:1/3;overflow-wrap:anywhere}
+.bi-with-gap .bi-book{color:#245fc9;font-weight:700}
+.bi-plan .plan-head,.bi-plan .plan-row{grid-template-columns:24px 36px 1fr 1fr .85fr;font-size:11px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 #biResult{gap:4px;flex-wrap:wrap}
 #biResult strong{color:#245fc9;font-size:16px}
 #biResult.bi-error{background:var(--red-soft);color:#ab3642}
 #biSummary:not(:empty){margin-top:6px;line-height:1.6}
 @media(max-width:359px){
+  .query-bar{flex-direction:column;gap:0}
+  .query-bar input{flex:none;min-width:0}
   .bi-counter button{width:29px}
   .bi-modes button{gap:3px;font-size:12px}
   .bi-fields{grid-template-columns:1fr 1.6fr}

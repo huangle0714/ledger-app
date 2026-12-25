@@ -525,8 +525,14 @@ test('账单分期：转出前已还部分、旧账及未出账消费相互独�
   await add(ctx, 'spend', '2026-10-01', 8000);
   const card = ctx.getCard(1);
   assert.equal(ctx.billContext(card).limit, 5000);
-  await assert.rejects(ctx.saveBillInst(1, null, billInput()), /超过/);
-  await ctx.saveBillInst(1, null, billInput({ principal: 4000, firstAmounts: [1000] }));
+  // 预览后还款导致待还变化，必须重新核对。重新填写时只转出当前仍欠的 5000。
+  await assert.rejects(ctx.saveBillInst(1, null, billInput({ billLimit:6000 })), /还差已变化/);
+  await ctx.saveBillInst(1, null, billInput({ billLimit:5000 }));
+  assert.equal(ctx.getInst(1, 1).principal, 5000);
+  assert.equal(ctx.instInfo(ctx.getInst(1, 1)).split.difference, 1000);
+  assert.equal(ctx.repaymentCapacity(card).remain, 0);
+  await ctx.saveBillInst(1, 1, billInput({ principal: 4000, firstAmounts: [1000] }));
+  assert.equal(ctx.instInfo(ctx.getInst(1, 1)).split.difference, 0);
   assert.equal(ctx.repaymentCapacity(card).remain, 1000);
   assert.equal(ctx.cardNeed(card), 1000);
   assert.deepEqual(Array.from(ctx.instInfo(ctx.getInst(1, 1)).plan, x => x.p), [1000,600,600,600,600,600]);
@@ -541,6 +547,202 @@ test('账单分期：转出前已还部分、旧账及未出账消费相互独�
   ctx.todayStr = () => '2026-10-22';
   await assert.rejects(ctx.saveBillInst(1, null, billInput()), /周期/);
 });
+test('账单分期：等额按账本本金转出和入账，银行差额只留档，不算还款或可用额度', async t => {
+  const { ctx, elements } = app(t);
+  ctx.run('UPDATE cards SET available=18000');
+  await add(ctx, 'spend', '2026-09-15', 11777.77);
+  const card = ctx.getCard(1);
+  const input = billInput({ principal:12000, firstAmounts:[] });
+  await ctx.saveBillInst(1, null, input);
+  const n = ctx.getInst(1, 1), info = ctx.instInfo(n);
+  assert.equal(n.actualPrincipal, 12000);
+  assert.equal(n.principal, 11777.77);
+  assert.equal(info.split.difference, 222.23);
+  assert.equal(info.rate, 0);
+  assert.deepEqual(Array.from(info.plan, r => r.actual), Array(6).fill(2000));
+  assert.deepEqual(Array.from(info.plan, r => r.p), [1962.96,1962.96,1962.96,1962.96,1962.96,1962.97]);
+  assert.deepEqual(Array.from(info.plan, r => r.difference), [37.04,37.04,37.04,37.04,37.04,37.03]);
+  const original = ctx.cycleDue(card, ctx.parseDate(input.sourceBill), ctx.todayStr());
+  assert.equal(original.transferred, 11777.77);
+  assert.equal(original.paid, 0); assert.equal(original.need, 0);
+  assert.equal(ctx.cardInstSummary(1).pendingP, 11777.77);
+  await assert.rejects(ctx.saveBillInst(1, null, input), /暂无待还/);
+  assert.equal(ctx.allTx().length, 1);
+  ctx.todayStr = () => '2027-03-22';
+  assert.equal(await ctx.catchUpInstallments(), 6);
+  assert.equal(await ctx.catchUpInstallments(), 0);
+  const rows = ctx.allTx().filter(t => t.instId);
+  const main = rows.filter(t => t.type === 'spend'), gaps = rows.filter(t => t.type === 'installment_diff');
+  assert.equal(rows.length, 12);
+  assert.deepEqual(Array.from(main, t => t.amount).reverse(), Array.from(info.plan, r => r.p));
+  assert.deepEqual(Array.from(gaps, t => t.amount).reverse(), Array.from(info.plan, r => r.difference));
+  assert.ok(rows.every(t => t.availableDelta === 0 && t.limitAmount === 0 && t.feeRate === 0));
+  gaps.forEach((t, i) => {
+    assert.equal(t.note, '分期差额');
+    assert.equal(t.instPeriod, main[i].instPeriod);
+    assert.equal(t.date, main[i].date);
+    assert.equal(t.time, main[i].time);
+    assert.equal(ctx.money2(t.amount + main[i].amount), 2000);
+  });
+  assert.equal(ctx.instInfo(n).posted, 6);
+  await assert.rejects(ctx.deleteTransaction(gaps[0].id), /整笔删除/);
+  await assert.rejects(ctx.deleteTransaction(main[0].id), /整笔删除/);
+  assert.equal(ctx.getCard(1).available, card.available);
+  assert.equal(ctx.repaymentCapacity(card).remain, 11777.77);
+  assert.equal(ctx.instInfo(n).leftP, 0);
+  for (const id of ['qOut', 'qPay', 'qCount', 'qList']) elements[id] = {};
+  ctx.runQuery();
+  assert.equal(elements.qPay.textContent, '¥0');
+  assert.equal(elements.qOut.textContent, '¥11,777.77');
+  assert.equal(elements.qCount.textContent, '13 笔');
+  assert.match(elements.qList.innerHTML, /分期差额.*不动额度.*不计入应还/);
+  await ctx.deleteInst(1, 1);
+  assert.equal(ctx.allTx().length, 1);
+  assert.equal(ctx.cycleDue(card, ctx.parseDate(input.sourceBill), ctx.todayStr()).need, 11777.77);
+});
+
+test('账单分期：前几期填银行本金，按比例分摊差额，手续费单计，备份后按原金额补记', async t => {
+  const { ctx } = await billApp(t);
+  const before = ctx.getCard(1).available;
+  await ctx.saveBillInst(1, null, billInput({ principal:7500, firstAmounts:[2000.01,1500.03], perFee:2 }));
+  const n = ctx.getInst(1, 1), info = ctx.instInfo(n);
+  assert.equal(info.split.difference, 1500);
+  assert.deepEqual(Array.from(info.plan, r => r.actual), [2000.01,1500.03,999.99,999.99,999.99,999.99]);
+  assert.deepEqual(Array.from(info.plan, r => r.difference), [400,300.01,200,200,200,199.99]);
+  assert.deepEqual(Array.from(info.plan, r => r.p), [1600.01,1200.02,799.99,799.99,799.99,800]);
+  assert.equal(info.payTotal, 6012);
+  assert.equal(info.rate, ctx.instIRR(7500, [2002.01,1502.03,1001.99,1001.99,1001.99,1001.99]));
+  const backup = bytes(ctx), original = ctx.summarizeDb(state(ctx, 'db'));
+  ctx.run('UPDATE installments SET actualPrincipal=7600');
+  const updated = ctx.summarizeDb(state(ctx, 'db'));
+  assert.notEqual(original.canon, updated.canon);
+  assert.equal(ctx.computeDiffs(original, updated)[0].lines[0].name, '实际分期金额');
+  ctx.todayStr = () => '2026-10-22';
+  await ctx.replaceDatabase(backup);
+  const restored = ctx.getInst(1, 1);
+  assert.equal(restored.actualPrincipal, 7500);
+  assert.equal(ctx.instInfo(restored).leftP, 4399.99);
+  assert.equal(ctx.cardNeed(ctx.getCard(1)), 1602.01);
+  assert.equal(ctx.getCard(1).available, before - 2);
+  ctx.todayStr = () => '2027-03-22';
+  assert.equal(await ctx.catchUpInstallments(), 5);
+  assert.equal(ctx.repaymentCapacity(ctx.getCard(1)).remain, 6012);
+  assert.equal(ctx.getCard(1).available, before - 12);
+});
+
+test('分期差额和还款差额独立留档，同一笔银行还款只抵扣账本应还', async t => {
+  const { ctx, setForm, elements } = await billApp(t);
+  const before = ctx.getCard(1).available;
+  await ctx.saveBillInst(1, null, billInput({principal:7500, firstAmounts:[], perFee:3}));
+  ctx.todayStr = () => '2026-10-22';
+  assert.equal(await ctx.catchUpInstallments(), 1);
+  assert.equal(ctx.getCard(1).available, before - 3);
+  assert.equal(ctx.cardNeed(ctx.getCard(1)), 1003);
+  state(ctx, 'recCard=getCard(1)');
+  setForm({recAmt:'1253',recDate:'2026-10-22'}, 'repayment');
+  await ctx.saveRecord(1);
+  const txs = ctx.allTx(), gap = txs.find(r => r.type === 'installment_diff');
+  assert.equal(gap.amount, 250);
+  assert.equal(txs.find(r => r.note === '还款差额').amount, 250);
+  assert.equal(ctx.getCard(1).available, before + 1000);
+  const cycle = ctx.cycleDue(ctx.getCard(1), ctx.parseDate('2026-10-22'), ctx.todayStr());
+  assert.equal(cycle.due, 1003); assert.equal(cycle.paid, 1003); assert.equal(cycle.need, 0);
+  for (const id of ['qOut', 'qPay', 'qCount', 'qList']) elements[id] = {};
+  setForm({ qFrom:'2026-10-22', qTo:'2026-10-22' });
+  ctx.runQuery();
+  assert.equal(elements.qOut.textContent, '¥3');
+  assert.equal(elements.qPay.textContent, '¥1,253');
+  assert.equal(elements.qCount.textContent, '4 笔');
+  assert.match(elements.qList.innerHTML, /还款差额/);
+  assert.match(elements.qList.innerHTML, /分期差额/);
+  await ctx.deleteInst(1, 1);
+  assert.equal(ctx.allTx().filter(r => r.instId).length, 0);
+  assert.equal(ctx.allTx().find(r => r.note === '还款差额').amount, 250);
+  assert.equal(ctx.getCard(1).available, before + 1003);
+});
+
+test('分期差额：恢复旧备份只补缺少的差额，结清后不提前入账，不重复扣费', async t => {
+  const { ctx } = await billApp(t);
+  const before = ctx.getCard(1).available;
+  await ctx.saveBillInst(1, null, billInput({principal:7500, perFee:2, startDate:'2026-10-12'}));
+  await ctx.closeInst(1,1);
+  const main = ctx.allTx().find(t => t.instId && t.type === 'spend');
+  ctx.run("DELETE FROM transactions WHERE type='installment_diff'");
+  const backup = bytes(ctx);
+  ctx.todayStr = () => '2026-11-22';
+  await ctx.replaceDatabase(backup);
+  const rows = ctx.allTx().filter(r => r.instId);
+  assert.equal(rows.length, 2);
+  assert.equal(rows.find(r => r.type === 'spend').id, main.id);
+  const diff = rows.find(r => r.type === 'installment_diff');
+  assert.equal(diff.amount, 300); assert.equal(diff.date, main.date);
+  assert.equal(ctx.getCard(1).available, before - 2);
+  assert.equal(ctx.instInfo(ctx.getInst(1,1)).posted, 1);
+  assert.equal(await ctx.catchUpInstallments(), 0);
+  await ctx.replaceDatabase(bytes(ctx));
+  assert.equal(ctx.allTx().length, 3);
+  await ctx.reopenInst(1,1);
+  assert.equal(await ctx.catchUpInstallments(), 1);
+  assert.equal(ctx.allTx().length, 5);
+  assert.equal(ctx.getCard(1).available, before - 4);
+});
+
+test('分期差额：写第二笔失败时整期回滚，允许重试。零差额不生成流水', async t => {
+  const { ctx } = await billApp(t);
+  const before = ctx.getCard(1).available;
+  const input = billInput({principal:7500, perFee:5, startDate:'2026-10-10'});
+  ctx.run("CREATE TRIGGER fail_gap BEFORE INSERT ON transactions WHEN NEW.type='installment_diff' BEGIN SELECT RAISE(ABORT,'gap failed'); END");
+  await assert.rejects(ctx.saveBillInst(1,null,input), /gap failed/);
+  assert.equal(ctx.allTx().length, 1);
+  assert.equal(ctx.allInsts().length, 0);
+  assert.equal(ctx.getCard(1).available, before);
+  ctx.run('DROP TRIGGER fail_gap');
+  assert.equal(await ctx.saveBillInst(1,null,input), 1);
+  assert.equal(ctx.allTx().length, 3);
+  await ctx.deleteInst(1,1);
+  assert.equal(ctx.getCard(1).available, before);
+  await ctx.saveBillInst(1,null,billInput({principal:6000.01,firstAmounts:[]}));
+  ctx.todayStr = () => '2027-03-22';
+  assert.equal(await ctx.catchUpInstallments(), 6);
+  const gaps = ctx.allTx().filter(t => t.type === 'installment_diff');
+  assert.equal(gaps.length, 1);
+  assert.equal(gaps[0].amount, 0.01); assert.equal(gaps[0].instPeriod, 6);
+});
+
+test('账单分期：极小差额和手填尾款按分保留正本金，不产生负差额', async t => {
+  const { ctx } = await billApp(t);
+  const context = ctx.billContext(ctx.getCard(1));
+  for (const [actual, limit, firstAmounts] of [[0.09,0.08,[]],[0.12,0.09,[0.02]],[100,0.06,[99.95]],[10.01,10,[0.01,0.02]]]) {
+    const n = ctx.billInstDraft({ ...context, limit }, billInput({ principal:actual, firstAmounts }));
+    const { plan } = ctx.instInfo({ ...n, id:1, cardId:1 });
+    assert.equal(plan.length, 6);
+    assert.ok(plan.every(r => r.p >= 0.01 && r.difference >= 0 && ctx.money2(r.p + r.difference) === r.actual));
+    assert.equal(ctx.money2(plan.reduce((s, r) => s + r.p, 0)), limit);
+    assert.equal(ctx.money2(plan.reduce((s, r) => s + r.actual, 0)), actual);
+  }
+});
+
+test('账单分期：旧账单分期迁移后无差额，已记金额和后续计划不变', async t => {
+  const { ctx } = await billApp(t);
+  await ctx.saveBillInst(1, null, billInput({ startDate:'2026-10-10' }));
+  const legacy = new SQL.Database(bytes(ctx));
+  legacy.run('ALTER TABLE installments DROP COLUMN actualPrincipal');
+  await ctx.replaceDatabase(legacy.export());
+  legacy.close();
+  const n = ctx.getInst(1, 1), info = ctx.instInfo(n);
+  assert.equal(n.actualPrincipal, null);
+  assert.equal(info.split.actual, 6000);
+  assert.equal(info.split.difference, 0);
+  assert.equal(info.posted, 1);
+  assert.deepEqual(Array.from(info.plan, r => r.p), [1500,1300,800,800,800,800]);
+  ctx.todayStr = () => '2026-11-10';
+  assert.equal(await ctx.catchUpInstallments(), 1);
+  // 11/10 的第二期已经入账，11/22 出账后才参与还款拆分。
+  assert.equal(ctx.allTx().find(r => r.instPeriod === 2).amount, 1300);
+  assert.equal(ctx.repaymentCapacity(ctx.getCard(1)).remain, 1500);
+  assert.equal(ctx.repaymentCapacity(ctx.getCard(1), '2026-11-22').remain, 2800);
+});
+
 test('账单分期：等额、尾差、非免息及提前指定首期，入账只扣手续费，删除恢复', async t => {
   const { ctx } = await billApp(t);
   const before = ctx.getCard(1).available;
