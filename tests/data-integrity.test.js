@@ -22,7 +22,7 @@ function app(t) {
     btoa: s => Buffer.from(s, 'binary').toString('base64'), atob: s => Buffer.from(s, 'base64').toString('binary'), SQLModule: SQL
   });
   vm.runInContext(source, ctx, { filename: 'app.js' });
-  vm.runInContext('SQL=SQLModule; db=new SQL.Database(); migrate(db); unlocked=true;', ctx);
+  vm.runInContext('SQL=SQLModule; db=new SQL.Database(); migrate(db); appReady=true;', ctx);
   ctx.run("INSERT INTO cards(id,bank,total,fixed,temporary,available,billDay,repayDay) VALUES(1,'测试',20000,20000,0,1000,'每月22号','固定：2026-10-11')");
   ctx.todayStr = () => '2026-10-15';
   ctx.persistNow = async () => { snapshots.push(vm.runInContext('db.export()', ctx)); };
@@ -357,10 +357,10 @@ test('R5：冲突检查会取消排队的自动上传，等待选择时禁止上
   await staleTimer(); await ctx.doSync();
   assert.equal(server.puts.length, 0); assert.ok(state(ctx, 'pendingCloudBytes'));
 });
-test('R5：登录前补记产生的改动不会自动上传', async t => {
+test('R5：账本启动期间补记产生的改动不会自动上传', async t => {
   const { ctx, timers } = app(t);
   const server = remote(ctx, changedCloud(ctx));
-  state(ctx, 'unlocked=false');
+  state(ctx, 'appReady=false');
   await add(ctx, 'spend', '2026-10-15', 100);
   await ctx.doSync({ automatic: true });
   assert.equal(timers.size, 0); assert.equal(server.puts.length, 0);
@@ -434,7 +434,7 @@ test('R7：正常等额本金及占额度分期按期入账、金额准确且幂
   assert.equal(await ctx.catchUpInstallments(), 0);
 });
 
-for (const method of ['import', 'pull', 'empty-login', 'conflict-cloud']) {
+for (const method of ['import', 'pull', 'empty-startup', 'conflict-cloud']) {
   test(`R8：${method} 恢复后立即补记并保留待同步标记`, async t => {
     const sourceApp = app(t).ctx;
     await sourceApp.saveInst(1, null, { principal: 1200, periods: 12, remaining: 12, startDate: '2026-09-01' });
@@ -445,7 +445,7 @@ for (const method of ['import', 'pull', 'empty-login', 'conflict-cloud']) {
       elements.impFile = { files: [{ arrayBuffer: async () => backup.slice().buffer }] };
       await ctx.doImport();
     } else if (method === 'pull') await ctx.pullFromCloud();
-    else if (method === 'empty-login') { ctx.run('DELETE FROM cards'); await ctx.syncOnOpen(); }
+    else if (method === 'empty-startup') { ctx.run('DELETE FROM cards'); await ctx.syncOnOpen(); }
     else { await ctx.syncOnOpen(); assert.ok(state(ctx, 'pendingCloudBytes')); await ctx.resolveSyncUseCloud(); }
     assert.equal(ctx.allTx().length, 2); assert.equal(ctx.getCard(1).available, 800);
     assert.equal(state(ctx, 'dirty'), true);

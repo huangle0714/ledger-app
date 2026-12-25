@@ -9,24 +9,15 @@
 <title>开发系统</title>
 <link rel="manifest" href="./manifest.webmanifest" />
 <link rel="apple-touch-icon" href="./icon.svg" />
-<link rel="stylesheet" href="./styles.css?v=20260901c" />
+<link rel="stylesheet" href="./styles.css?v=20261225c" />
 <link rel="stylesheet" href="./pwa-overrides.css?v=20261225b" />
 </head>
 <body>
 
-<section class="auth-screen show" id="authScreen">
-<div class="auth-logo">💳</div>
-<h1>开发系统</h1>
-<div class="auth-card">
-<label>密码</label>
-<input id="authInput" type="password" placeholder="输入密码" autocomplete="current-password" />
-<button class="auth-btn" onclick="tryLogin()">登录</button>
-<div class="auth-err" id="authErr"></div>
-</div>
-<p class="auth-note">数据仅保存在本机浏览器,不上传服务器。可在设置中一键备份到你的 GitHub 私有仓库。</p>
-</section>
+<p id="startupStatus" class="startup-status" role="status">正在打开本机账本…</p>
+<noscript><p class="startup-status">请启用 JavaScript 后重新打开。</p></noscript>
 
-<main class="phone-shell" id="appShell" style="display:none">
+<main class="phone-shell" id="appShell" hidden>
 <header class="topbar"><div><p class="eyebrow">开发系统管理</p><h1 id="pageTitle">总览</h1></div><button class="topbar-search" onclick="openQuery()" title="流水查询">🔍</button></header>
 
 <section class="page active" data-page="home">
@@ -56,10 +47,6 @@
 <button class="setting-row" onclick="openBackupCfg()"><span class="setting-icon blue">⚙</span><span>备份设置(GitHub 仓库 / 令牌)</span><span class="chevron">›</span></button>
 <button class="setting-row" onclick="openExport()"><span class="setting-icon purple">⇩</span><span>导出 .db 备份文件</span><span class="chevron">›</span></button>
 <button class="setting-row" onclick="openImport()"><span class="setting-icon orange">⇧</span><span>导入 .db（含 xyk 数据）</span><span class="chevron">›</span></button>
-</div>
-<div class="settings-group"><p class="eyebrow">安全</p>
-<button class="setting-row" onclick="openPwd()"><span class="setting-icon green">🔑</span><span>修改密码</span><span class="chevron">›</span></button>
-<button class="setting-row" onclick="lockApp()"><span class="setting-icon red">⎋</span><span>锁定 / 退出</span><span class="chevron">›</span></button>
 </div>
 <div class="settings-group"><p class="eyebrow">卡片管理</p>
 <button class="setting-row" onclick="openAdd()"><span class="setting-icon blue">＋</span><span>添加卡片</span><span class="chevron">›</span></button>
@@ -126,7 +113,7 @@ if (/(\?|&)diag/.test(location.search)) {
 
 <script src="./vendor/sql-wasm.js"></script>
 <script src="./seed-data.js"></script>
-<script src="./app.js?v=20261225b"></script>
+<script src="./app.js?v=20261225c"></script>
 <script>
 // 已切换为普通联网网页：不再注册 Service Worker，也不依赖离线缓存。
 // 清理手机上旧版本留下的 Service Worker 和 Cache Storage，避免继续显示旧页面。

@@ -5,11 +5,9 @@
 const DEFAULT_FEE_RATE = 0.0025;
 const BILL_DIFF_TYPE = 'installment_diff'; // 分期差额只留档，按类型识别，不依赖用户填写的备注
 const DB_KEY = 'sqlite';
-const PASS_KEY = 'ledger-pass';
 const GH_KEY = 'ledger-gh';
 const SYNC_TIME_KEY = 'ledger-sync-time';
 const SYNC_DIRTY_KEY = 'ledger-sync-dirty';
-const DEFAULT_PASS = '85168377';
 const AUTO_SYNC_DELAY = 1800;
 const MARKS = ['blue', 'orange', 'purple', 'teal', 'red'];
 /* 码牌左侧方块的归属名配色:10 色,与银行 5 色分开,名字多也不容易撞色 */
@@ -22,13 +20,6 @@ const titles = { home: '总览', cards: '我的卡片', plates: '码牌', settin
 
 let SQL = null;      // sql.js 模块
 let db = null;       // 当前数据库
-/* modify by huangle 日期:2026-08-25 打开数据库这件事本身要能被等待
-   boot() 是异步的又没人 await,以前输密码够快就会在 openDatabase() 还没跑完时进主界面,
-   接着 syncOnOpen() 拿 SQL=null 去 new SQL.Database,报「null is not an object」,
-   还被 summarizeDb 的 try/catch 吞成「云端数据无法解析」——其实云端好得很。 */
-let bootDone = null; // boot() 那一次的 Promise(它内部吞了异常,await 完看 db/bootErr 就知道成没成)
-let bootErr = '';    // 初始化失败的真实原因,登录界面和 toast 都要能说出来
-let loggingIn = false; // 正在等库打开,挡住重复登录
 let sortKey = 'repayDay';
 /* modify by huangle 日期:2026-08-28 默认从 desc 改成 asc(最早在前)。
    未使用(空时间)的码牌仍然沉底:sortedPlates 里 !av return 1 与排序方向无关,asc/desc 两边都成立,
@@ -44,7 +35,7 @@ let databaseReplacing = false;
 let recordSaving = false;
 let pendingPersistence = 0;
 let changeVersion = 0;
-let unlocked = false; // 是否已通过密码进入(用于登录后再自动拉取)
+let appReady = false; // 账本和到期分期处理完成后才显示页面并启动同步
 let lastCatchUp = 0;  // 本次打开自动补记了多少期分期
 
 /* ---------- 基础工具 ---------- */
@@ -1412,7 +1403,7 @@ function dueForced() {
 }
 function maybeShowOverdueAlert() {
   const force = dueForced();
-  if (!unlocked) { if (force) toast('诊断:还没解锁'); return; }
+  if (!appReady) return;
   const list = overdueCards();                             /* 走 overdueOf 缓存,提前算一次不费什么 */
   if (!list.length) { if (force) toast('诊断:一张逾期卡都没有(判定认为不欠了)'); return; }
   if (dueSnoozed() && !force) return;                      /* 不带 ?due=1 时行为与原来一字不差 */
@@ -2111,72 +2102,6 @@ function confirmDelCard(id) {
     deleteCard(id).then(() => { renderAll(); openManage(); toast('已删除'); });
   }
 }
-/* ---------- 登录 / 本地密码 ---------- */
-async function sha(s) { const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)); return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join(''); }
-async function ensureDefaultPass() { if (!localStorage.getItem(PASS_KEY)) localStorage.setItem(PASS_KEY, await sha(DEFAULT_PASS)); }
-async function tryLogin() {
-  /* modify by huangle 日期:2026-08-25 等库的这几百毫秒里连点两次登录,会进两回主界面、同步也跑两遍 */
-  if (loggingIn) return;
-  loggingIn = true;
-  try { await doLogin(); } finally { loggingIn = false; }
-}
-async function doLogin() {
-  const input = document.getElementById('authInput').value;
-  const err = document.getElementById('authErr');
-  if (!input) { err.textContent = '请输入密码'; return; }
-  const ok = (await sha(input)) === localStorage.getItem(PASS_KEY);
-  if (!ok) { err.textContent = '密码不正确'; return; }
-  err.textContent = '';
-  /* modify by huangle 日期:2026-08-25 数据库没打开就别放人进去
-     以前密码对了就直接进,库还在加载时进去看到的是「¥0、一张卡都没有」,
-     还会顺带误报云端解析失败;真打不开也要在这儿把原因说清楚。 */
-  if (!db) {
-    err.style.color = '#59636f';
-    err.textContent = '正在打开本机数据,请稍候…';
-    const ready = await whenDbReady();
-    err.style.color = '';
-    if (!ready) { err.textContent = '本机数据打不开:' + (bootErr || '未知原因') + ',请刷新页面重试'; return; }
-    err.textContent = '';
-  }
-  document.getElementById('authInput').value = '';
-  showApp();
-}
-function showApp() {
-  document.getElementById('authScreen').classList.remove('show');
-  document.getElementById('appShell').style.display = '';
-  document.querySelector('.bottom-nav').style.display = '';
-  window.scrollTo(0, 0);
-  unlocked = true;
-  // 输入密码后:不管本地是否有数据,都自动从 GitHub 拉取最新数据
-  // 逾期提醒挂在同步之后:同步可能改数据、也可能自己弹冲突框抢走 #mb,拉完再判才准
-  /* 再兜一道:库没打开就别去同步,否则 new SQL.Database(null) 会被当成云端坏了 */
-  whenDbReady().then(ready => {
-    if (!ready) { toast('本机数据没打开:' + (bootErr || '未知原因') + ',刷新页面重来一次'); return; }
-    return syncOnOpen();
-  }).finally(() => { if (db) maybeShowOverdueAlert(); });
-}
-function lockApp() {
-  closeM();
-  unlocked = false;
-  document.getElementById('authScreen').classList.add('show');
-  document.getElementById('appShell').style.display = 'none';
-  document.querySelector('.bottom-nav').style.display = 'none';
-  window.scrollTo(0, 0);
-}
-function openPwd() {
-  setModal('修改密码', `<p class="muted" style="margin:-6px 0 10px">修改打开 App 的本地密码(仅存本机,用于遮挡,非服务器级鉴权)。</p>` +
-    `<label class="field-label">当前密码</label><input id="p0" class="modal-input" type="password" placeholder="输入当前密码">` +
-    `<label class="field-label">新密码</label><input id="p1" class="modal-input" type="password" placeholder="至少 4 位">` +
-    `<label class="field-label">确认新密码</label><input id="p2" class="modal-input" type="password" placeholder="再次输入">` +
-    `<button class="primary-action" onclick="savePwd()">保存新密码</button>`);
-}
-async function savePwd() {
-  const cur = document.getElementById('p0').value, n1 = document.getElementById('p1').value, n2 = document.getElementById('p2').value;
-  if ((await sha(cur)) !== localStorage.getItem(PASS_KEY)) { toast('当前密码不正确'); return; }
-  if (n1.length < 4) { toast('新密码至少 4 位'); return; }
-  if (n1 !== n2) { toast('两次输入不一致'); return; }
-  localStorage.setItem(PASS_KEY, await sha(n1)); closeM(); toast('密码已修改');
-}
 /* ---------- 备份与同步(GitHub 私有仓库) ---------- */
 function ghCfg() { try { return JSON.parse(localStorage.getItem(GH_KEY) || '{}'); } catch (e) { return {}; } }
 function ghReady(cfg = ghCfg()) { return Boolean(cfg.user && cfg.repo && cfg.token); }
@@ -2206,10 +2131,10 @@ function openSync() {
   const connected = ghReady(cfg);
   const info = connected ? `${esc(cfg.user)} / ${esc(cfg.repo)}` : '尚未配置备份仓库';
   setModal('备份与同步',
-    `<p class="muted" style="margin:-6px 0 12px">已启用自动同步：输入密码进入后自动拉取云端数据并与本机对比，若有差异会让你选择用本机还是云端；新增、修改或删除后自动备份到 GitHub 私有仓库。</p>` +
+    `<p class="muted" style="margin:-6px 0 12px">已启用自动同步：打开账本后自动拉取云端数据并与本机对比，若有差异会让你选择用本机还是云端；新增、修改或删除后自动备份到 GitHub 私有仓库。</p>` +
     `<div class="af-rule"><span class="af-r-ic" style="background:var(--green-soft);color:var(--green)">☁</span><span class="af-r-body"><span class="af-r-title">${info}</span><span class="af-r-sub" id="syncState">${connected ? '已连接 · 数据库 ' + dbSizeText() : '请先在「备份设置」填写仓库和令牌'}</span></span><span class="af-r-state">${connected ? '私有' : '未配置'}</span></div>` +
     (connected ? `<button class="primary-action" onclick="doSync()">立即备份并同步</button><button class="secondary-action" style="border-color:#cfe0ff;background:#f4f8ff;color:var(--blue)" onclick="doPull()">从云端恢复</button>` : `<button class="primary-action" onclick="openBackupCfg()">去配置备份</button>`) +
-    `<p class="auth-note" style="color:var(--muted);margin-top:16px">自动同步只在网页打开且联网时运行。连续修改会合并后同步；发现本机与云端冲突时暂停上传，选择以哪份为准后再继续。令牌只保存在本机。</p>`);
+    `<p class="backup-note">自动同步只在网页打开且联网时运行。连续修改会合并后同步；发现本机与云端冲突时暂停上传，选择以哪份为准后再继续。令牌只保存在本机。</p>`);
 }
 async function ghRequest(cfg, method, extra, accept) {
   const url = `https://api.github.com/repos/${cfg.user}/${cfg.repo}/contents/ledger.db`;
@@ -2248,7 +2173,7 @@ async function ghFetchDbBytes(cfg) {
 }
 function scheduleAutoSync(delay = AUTO_SYNC_DELAY) {
   clearTimeout(autoSyncTimer);
-  if (!dirty || !ghReady() || !unlocked || syncRunning || pendingCloudBytes || databaseReplacing || pendingPersistence || !syncVerified || verifiedBackup !== backupIdentity()) return;
+  if (!dirty || !ghReady() || !appReady || syncRunning || pendingCloudBytes || databaseReplacing || pendingPersistence || !syncVerified || verifiedBackup !== backupIdentity()) return;
   autoSyncTimer = setTimeout(() => doSync({ automatic: true }), delay);
 }
 function backupIdentity(cfg = ghCfg()) { return cfg.user + '/' + cfg.repo; }
@@ -2270,7 +2195,7 @@ async function cloudSnapshot(cfg) {
 }
 async function doSync(options = {}) {
   const automatic = Boolean(options.automatic);
-  if (!ghReady() || !unlocked || databaseReplacing || pendingPersistence) return false;
+  if (!ghReady() || !appReady || databaseReplacing || pendingPersistence) return false;
   /* modify by huangle 日期:2026-08-25 库没打开就不备份
      下面 isDbEmpty() 要查库,db 为 null 会直接抛;更要紧的是这时候本机看着就是空的,
      万一走到上传分支等于拿空库覆盖云端。宁可这次不备份。 */
@@ -2298,7 +2223,7 @@ async function doSync(options = {}) {
     const sha = await remoteHead(cfg);
     const expected = resolving ? pendingCloudSha : remoteSha;
     if (sha !== expected) { syncVerified = false; recheck = true; return false; }
-    if (!unlocked || backupIdentity() !== backupIdentity(cfg) || databaseReplacing || pendingPersistence) return false;
+    if (!appReady || backupIdentity() !== backupIdentity(cfg) || databaseReplacing || pendingPersistence) return false;
     const syncingVersion = changeVersion;
     const body = { message: '备份账务数据 ' + nowStamp(), content: bytesToB64(db.export()) };
     if (sha) body.sha = sha;
@@ -2472,7 +2397,7 @@ function showSyncConflict(L, C, cloudBytes, sha = null) {
     renderDiffList(diffs) +
     `<button class="primary-action" style="margin-top:16px" onclick="resolveSyncUseCloud()">用云端数据(覆盖本机)</button>` +
     `<button class="secondary-action" style="border-color:#cfe0ff;background:#f4f8ff;color:var(--blue)" onclick="resolveSyncUseLocal()">用本机数据(上传覆盖云端)</button>` +
-    `<p class="auth-note" style="color:var(--muted);margin-top:14px">选择后另一份会被覆盖。若想先保留两份,可先在设置里「导出 .db」备份。</p>`);
+    `<p class="backup-note">选择后另一份会被覆盖。若想先保留两份,可先在设置里「导出 .db」备份。</p>`);
 }
 async function resolveSyncUseCloud() {
   if (!pendingCloudBytes) { closeM(); return; }
@@ -2496,9 +2421,9 @@ async function resolveSyncUseLocal() {
   if (ok) closeM();
   toast(ok ? '已用本机数据覆盖云端' : '上传失败,请稍后在「备份与同步」重试');
 }
-// 登录后自动同步:拉取云端 → 与本机对比 → 有差异让用户选(用本机 or 用云端)
+// 本机账本打开后检查云端备份，有差异时由用户选择。
 async function syncOnOpen() {
-  if (!ghReady() || !unlocked || !navigator.onLine || syncRunning || databaseReplacing) return;
+  if (!ghReady() || !appReady || !navigator.onLine || syncRunning || databaseReplacing) return;
   /* modify by huangle 日期:2026-08-25 库没打开就直接不同步
      summarizeDb 内部是 try/catch 兜底的,拿 null 进去只会静悄悄返回 {ok:false},
      于是错怪到云端头上。这里说清楚是本机还没就绪,云端一个字节都不用碰。 */
@@ -2551,7 +2476,7 @@ function saveBackupCfg() {
   pendingCloudBytes = null; pendingCloudSha = null;
   localStorage.setItem(GH_KEY, JSON.stringify({ user: val('gUser'), repo: val('gRepo'), token: document.getElementById('gToken').value.trim() }));
   updateSyncLabel(); toast('已保存备份设置'); openSync();
-  if (unlocked && !syncRunning) syncOnOpen();
+  if (appReady && !syncRunning) syncOnOpen();
 }
 /* ---------- 导出 / 导入 .db ---------- */
 function dbTables(source) {
@@ -2696,7 +2621,7 @@ function scheduleBillCheck(delay) {
   dayTimer = setTimeout(checkBillDay, delay ?? (midnight - now + 1000));
 }
 async function checkBillDay() {
-  if (!db || !checkedDay || checkingDay || document.hidden) return;
+  if (!appReady || !db || !checkedDay || checkingDay || document.hidden) return;
   const today = todayStr();
   if (today === checkedDay) return scheduleBillCheck();
   if (databaseReplacing || pendingPersistence || syncRunning || pendingCloudBytes || billSaving) {
@@ -2707,7 +2632,7 @@ async function checkBillDay() {
     lastCatchUp = await catchUpInstallments();
     checkedDay = today;
     renderAll();
-    if (lastCatchUp && unlocked) toast(`已自动入账 ${lastCatchUp} 期分期`);
+    if (lastCatchUp) toast(`已自动入账 ${lastCatchUp} 期分期`);
   } catch (e) { toast('跨日检查失败，请刷新重试：' + e.message); }
   finally {
     checkingDay = false;
@@ -2719,38 +2644,35 @@ async function checkBillDay() {
 document.addEventListener('visibilitychange', checkBillDay);
 window.addEventListener('pageshow', checkBillDay);
 document.getElementById('mb').addEventListener('click', e => { if (e.target.id === 'mb') closeM(); });
-document.getElementById('authInput').addEventListener('keydown', e => { if (e.key === 'Enter') tryLogin(); });
 
 async function boot() {
+  const status = document.getElementById('startupStatus');
   try {
-    await ensureDefaultPass();
     await openDatabase();
-    checkedDay = todayStr();
+    const day = todayStr();
     lastCatchUp = await catchUpInstallments();
-    scheduleBillCheck();
     renderAll();
     updateSyncLabel();
-    // 拉取放到登录成功后(showApp),确保"输入密码后才自动拉取 GitHub 数据"
+    checkedDay = day;
   } catch (e) {
-    bootErr = e && e.message ? e.message : String(e);
-    document.getElementById('authErr').textContent = '初始化失败:' + bootErr;
-    /* 已经进了主界面才失败的话,登录页那行字看不见,补一条 toast,别让人以为是云端的问题 */
-    if (unlocked) toast('本机数据没打开:' + bootErr + ',先别记账,刷新页面重来一次');
+    const message = e instanceof Error ? e.message : String(e);
+    status.classList.add('error');
+    status.textContent = '本机账本打开失败（' + message + '）。请刷新页面重试。';
     console.error(e);
+    return;
   }
+  appReady = true;
+  document.getElementById('appShell').hidden = false;
+  status.hidden = true;
+  scheduleBillCheck();
+  await syncOnOpen();
+  // 云端恢复或冲突弹层可能改变账本，等同步检查结束再提示逾期。
+  maybeShowOverdueAlert();
 }
-/* modify by huangle 日期:2026-08-25 用数据库前先过这道门
-   boot() 自己吞了异常,所以 await 它一定会 resolve;回来看 db 有没有就知道成没成。 */
-async function whenDbReady() {
-  if (db) return true;
-  if (bootDone) { try { await bootDone; } catch (e) { } }
-  return !!db;
-}
+
 window.addEventListener('online', () => {
-  if (!unlocked) return;      // 未登录不联网同步
-  if (!db) return;            // 数据库还没打开,同步没有意义
-  if (dirty) scheduleAutoSync(300);
+  if (!appReady) return;
+  if (dirty && syncVerified) scheduleAutoSync(300);
   else syncOnOpen();
 });
-bootDone = boot();
-
+boot();
